@@ -21,4 +21,6 @@ type Project struct {
 	Name        string
 	Description string
 	NoCache     bool
+	SBOM        string
+	Slim        bool
 }

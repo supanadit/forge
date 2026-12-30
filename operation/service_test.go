@@ -86,3 +86,32 @@ func TestRun_InterpolatesUserAndFS(t *testing.T) {
 	require.NoError(t, err)
 	rt.AssertExpectations(t)
 }
+
+func TestRun_IdempotentSourceAndBinarySkipWhenVerified(t *testing.T) {
+	rt := new(mocks.Runtime)
+	pk := new(mocks.PackageInstaller)
+	comp := &stubCompiler{}
+
+	rt.On("Verify", []domain.VerifyCheck{{File: "/opt/app/bin/app"}}).Return(nil).Once()
+	rt.On("Verify", []domain.VerifyCheck{{File: "/usr/local/bin/tool"}}).Return(nil).Once()
+
+	svc := NewService(rt, pk, stubFetcher{dir: "/should-not-fetch"}, comp)
+	res, err := svc.Run(context.Background(), RunRequest{
+		Ops: []domain.Operation{
+			{SourceInstall: &domain.SourceInstall{
+				Type:   "archive",
+				URL:    "https://example.com/app.tar.gz",
+				Prefix: "/opt/app",
+				Verify: []domain.VerifyCheck{{File: "/opt/app/bin/app"}},
+			}},
+			{BinaryInstall: &domain.BinaryInstall{
+				URL:  "https://example.com/tool.tar.gz",
+				Copy: []domain.CopySpec{{From: "tool", To: "/usr/local/bin/tool"}},
+			}},
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "/opt/app", res.Prefix)
+	assert.Empty(t, comp.gotCompile.SourceDir, "compiler must not run when verify already passes")
+	rt.AssertExpectations(t)
+}

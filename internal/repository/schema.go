@@ -21,6 +21,8 @@ type ProjectDTO struct {
 	Name        string `toml:"name"`
 	Description string `toml:"description"`
 	NoCache     bool   `toml:"no_cache"`
+	SBOM        string `toml:"sbom"`
+	Slim        bool   `toml:"slim"`
 }
 
 // IncludeDTO references another manifest file to splice inline.

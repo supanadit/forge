@@ -67,6 +67,8 @@ func resolveManifestFile(ctx context.Context, path string, visited map[string]bo
 			Name:        dto.Project.Name,
 			Description: dto.Project.Description,
 			NoCache:     dto.Project.NoCache,
+			SBOM:        dto.Project.SBOM,
+			Slim:        dto.Project.Slim,
 		},
 		Vars: dto.Vars,
 	}

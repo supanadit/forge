@@ -45,6 +45,8 @@ func (h *BuildHandler) buildCmd() *cobra.Command {
 	cmd.Flags().String("cache-dir", "", "Override build cache directory")
 	cmd.Flags().Bool("no-cache", false, "Disable the build cache and run all steps")
 	cmd.Flags().String("pkg-manager", "", "Override OS package manager detection (apt, dnf, yum, apk)")
+	cmd.Flags().String("sbom", "", "Write a CycloneDX 1.5 JSON SBOM to path (or '-' for stdout)")
+	cmd.Flags().Bool("slim", false, "Slim image after build (clear fetch cache, strip ELF debug symbols, prune docs/static libs)")
 	return cmd
 }
 
@@ -58,6 +60,8 @@ func (h *BuildHandler) run(cmd *cobra.Command, args []string) error {
 	cacheDir, _ := cmd.Flags().GetString("cache-dir")
 	noCache, _ := cmd.Flags().GetBool("no-cache")
 	pkgManager, _ := cmd.Flags().GetString("pkg-manager")
+	sbomPath, _ := cmd.Flags().GetString("sbom")
+	slim, _ := cmd.Flags().GetBool("slim")
 
 	opts := domain.BuildOptions{
 		Parallel:     parallel,
@@ -68,6 +72,8 @@ func (h *BuildHandler) run(cmd *cobra.Command, args []string) error {
 		CacheDir:     cacheDir,
 		NoCache:      noCache,
 		PkgManager:   pkgManager,
+		SBOMPath:     sbomPath,
+		Slim:         slim,
 	}
 
 	out := cmd.OutOrStdout()

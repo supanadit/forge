@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/supanadit/forge/domain"
 	"github.com/supanadit/forge/pkg/checksum"
@@ -63,7 +64,7 @@ func validateOps(stepName string, ops []domain.Operation, res *domain.Validation
 			validatePackages(stepName, op.Packages, res)
 		}
 		if src := op.SourceInstall; src != nil {
-			if src.Checksum != "" {
+			if src.Checksum != "" && !strings.Contains(src.Checksum, "${") {
 				if err := checksum.ValidateFormat(src.Checksum, src.ChecksumType); err != nil {
 					res.Errors = append(res.Errors, fmt.Sprintf("step %q: %s", stepName, err.Error()))
 				}

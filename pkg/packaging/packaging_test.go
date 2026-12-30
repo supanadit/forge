@@ -97,3 +97,9 @@ func TestCheckerNilSafeOnFailure(t *testing.T) {
 	c := NewChecker()
 	_ = c.Installed("definitely-not-a-real-pkg-forge-test")
 }
+
+func TestParseDebianCopyrightLicense(t *testing.T) {
+	content := "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\nFiles: *\nLicense: MIT\n"
+	assert.Equal(t, "MIT", parseDebianCopyrightLicense(content))
+	assert.Equal(t, "", parseDebianCopyrightLicense("plain copyright notice"))
+}

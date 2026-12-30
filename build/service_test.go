@@ -32,7 +32,7 @@ func TestBuild_SuccessExecutesInOrder(t *testing.T) {
 		Return(domain.StepResult{Status: domain.StepStatusSuccess}, nil).Times(3)
 	exec.On("Cleanup", mock.Anything, mock.AnythingOfType("domain.CleanupOptions")).Return(nil).Once()
 
-	res, err := NewService(src, exec).Build(ctx, "simple", domain.BuildOptions{})
+	res, err := NewService(src, exec, nil).Build(ctx, "simple", domain.BuildOptions{})
 	require.NoError(t, err)
 	assert.Len(t, res.Steps, 3)
 	for _, sr := range res.Steps {
@@ -52,7 +52,7 @@ func TestBuild_DryRunSkipsExecution(t *testing.T) {
 		},
 	}, nil)
 
-	res, err := NewService(src, exec).Build(context.Background(), "simple", domain.BuildOptions{DryRun: true})
+	res, err := NewService(src, exec, nil).Build(context.Background(), "simple", domain.BuildOptions{DryRun: true})
 	require.NoError(t, err)
 	assert.Len(t, res.Steps, 2)
 	for _, sr := range res.Steps {
@@ -76,7 +76,7 @@ func TestBuild_FailFast(t *testing.T) {
 	exec.On("Execute", mock.Anything, mock.AnythingOfType("domain.Step"), mock.AnythingOfType("domain.StepContext")).
 		Return(domain.StepResult{}, domain.ErrStepFailed).Once()
 
-	_, err := NewService(src, exec).Build(context.Background(), "chain", domain.BuildOptions{FailFast: true})
+	_, err := NewService(src, exec, nil).Build(context.Background(), "chain", domain.BuildOptions{FailFast: true})
 	require.ErrorIs(t, err, domain.ErrStepFailed)
 	exec.AssertExpectations(t)
 }
@@ -99,7 +99,7 @@ func TestBuild_NoFailFastRunsIndependentAndSkipsDependents(t *testing.T) {
 		Return(domain.StepResult{Name: "ok", Status: domain.StepStatusSuccess}, nil).Once()
 	exec.On("Cleanup", mock.Anything, mock.Anything).Return(nil).Once()
 
-	res, err := NewService(src, exec).Build(context.Background(), "dag", domain.BuildOptions{FailFast: false})
+	res, err := NewService(src, exec, nil).Build(context.Background(), "dag", domain.BuildOptions{FailFast: false})
 	require.ErrorIs(t, err, domain.ErrStepFailed, "build must still report failure when FailFast is false")
 
 	status := map[string]domain.StepStatus{}
@@ -145,7 +145,7 @@ func TestBuild_RespectsParallelLimit(t *testing.T) {
 		},
 	}, nil)
 	exec := &parallelExecutor{}
-	_, err := NewService(src, exec).Build(context.Background(), "par", domain.BuildOptions{Parallel: 2})
+	_, err := NewService(src, exec, nil).Build(context.Background(), "par", domain.BuildOptions{Parallel: 2})
 	require.NoError(t, err)
 	assert.LessOrEqual(t, exec.peak.Load(), int32(2))
 }

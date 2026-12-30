@@ -1,0 +1,88 @@
+package sbom
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/supanadit/forge/domain"
+)
+
+type stubReader struct{ m domain.Manifest }
+
+func (s stubReader) Load(context.Context, string) (domain.Manifest, error) { return s.m, nil }
+
+type recordingWriter struct {
+	path string
+	doc  domain.SBOMDocument
+}
+
+func (w *recordingWriter) Write(path string, doc domain.SBOMDocument) error {
+	w.path = path
+	w.doc = doc
+	return nil
+}
+
+func TestGenerate_PackagesSourceAndBinaryWithAutoLicense(t *testing.T) {
+	srcDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(srcDir, "COPYRIGHT"), []byte("PostgreSQL License\nCopyright PostgreSQL Global Development Group"), 0o644))
+
+	m := domain.Manifest{
+		Project: domain.Project{Name: "postgres-image", Description: "Postgres container"},
+		Vars:    map[string]string{"PG_VER": "17.2"},
+		Steps: []domain.Step{
+			{
+				Name: "base",
+				Ops: []domain.Operation{{Packages: &domain.PackagesOp{
+					Build:   []string{"bison"},
+					Runtime: []string{"curl"},
+				}}},
+			},
+			{
+				Name:      "postgresql",
+				DependsOn: []string{"base"},
+				Ops: []domain.Operation{{SourceInstall: &domain.SourceInstall{
+					Type:     "archive",
+					URL:      "https://ftp.postgresql.org/pub/source/v${PG_VER}/postgresql-${PG_VER}.tar.gz",
+					Checksum: "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2",
+				}}},
+			},
+			{
+				Name: "pgmetrics",
+				Ops: []domain.Operation{{BinaryInstall: &domain.BinaryInstall{
+					URL:     "https://github.com/rapidloop/pgmetrics/releases/download/v1.16.0/pgmetrics_1.16.0_linux_amd64.tar.gz",
+					License: "Apache-2.0",
+				}}},
+			},
+		},
+	}
+
+	writer := &recordingWriter{}
+	svc := NewService(stubReader{m: m}, writer)
+	doc, err := svc.GenerateFromManifest(context.Background(), domain.SBOMInput{
+		Manifest:   m,
+		Vars:       m.Vars,
+		SourceDirs: map[string]string{"postgresql": srcDir},
+		Options:    domain.SBOMOptions{OutputPath: "sbom.cdx.json", PkgManager: "apt"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "sbom.cdx.json", writer.path)
+	assert.Len(t, doc.Components, 4)
+
+	byName := map[string]domain.SBOMComponent{}
+	for _, c := range doc.Components {
+		byName[c.Name] = c
+	}
+	assert.Equal(t, "required", byName["curl"].Scope)
+	assert.Equal(t, "excluded", byName["bison"].Scope)
+	assert.Equal(t, "17.2", byName["postgresql"].Version)
+	assert.Equal(t, []string{"PostgreSQL"}, byName["postgresql"].Licenses)
+	require.Len(t, byName["postgresql"].Hashes, 1)
+	assert.Equal(t, "SHA-256", byName["postgresql"].Hashes[0].Alg)
+	assert.Equal(t, []string{"Apache-2.0"}, byName["pgmetrics"].Licenses)
+	assert.Contains(t, byName["pgmetrics"].PURL, "pkg:github/rapidloop/pgmetrics@1.16.0")
+}

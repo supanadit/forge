@@ -32,15 +32,21 @@ type StepExecutor interface {
 	Cleanup(ctx context.Context, opts domain.CleanupOptions) error
 }
 
+// SBOMGenerator emits an SBOM document from a completed build.
+type SBOMGenerator interface {
+	GenerateFromManifest(ctx context.Context, in domain.SBOMInput) (domain.SBOMDocument, error)
+}
+
 // Service orchestrates the build pipeline.
 type Service struct {
 	manifest ManifestSource
 	executor StepExecutor
+	sbom     SBOMGenerator
 }
 
 // NewService creates a build service.
-func NewService(m ManifestSource, e StepExecutor) *Service {
-	return &Service{manifest: m, executor: e}
+func NewService(m ManifestSource, e StepExecutor, sbomGen SBOMGenerator) *Service {
+	return &Service{manifest: m, executor: e, sbom: sbomGen}
 }
 
 // Build loads the manifest, plans execution order, and runs steps in parallel
@@ -53,6 +59,7 @@ func (s *Service) Build(ctx context.Context, manifestPath string, opts domain.Bu
 		return domain.BuildResult{}, err
 	}
 	opts.NoCache = opts.NoCache || m.Project.NoCache
+	opts.Slim = opts.Slim || m.Project.Slim
 
 	plan, err := schedule(m.Steps)
 	if err != nil {
@@ -89,7 +96,40 @@ func (s *Service) Build(ctx context.Context, manifestPath string, opts domain.Bu
 	if opts.FailFast && state.firstErr != nil {
 		return res, state.firstErr
 	}
-	if err := s.executor.Cleanup(ctx, domain.CleanupOptions{Verbose: opts.Verbose, NoCache: opts.NoCache}); err != nil {
+	// Emit SBOM before Cleanup so fetched source trees (for license detection)
+	// and OS package copyright files are still present on disk.
+	sbomPath := opts.SBOMPath
+	if sbomPath == "" {
+		sbomPath = m.Project.SBOM
+	}
+	var prefixes []string
+	seenPrefix := map[string]bool{}
+	srcDirs := make(map[string]string, len(results))
+	for _, r := range results {
+		if r.SourceDir != "" {
+			srcDirs[r.Name] = r.SourceDir
+		}
+		if r.Prefix != "" && !seenPrefix[r.Prefix] {
+			seenPrefix[r.Prefix] = true
+			prefixes = append(prefixes, r.Prefix)
+		}
+	}
+	if sbomPath != "" && s.sbom != nil && state.firstErr == nil {
+		if _, err := s.sbom.GenerateFromManifest(ctx, domain.SBOMInput{
+			Manifest:   m,
+			Vars:       vars,
+			SourceDirs: srcDirs,
+			Options:    domain.SBOMOptions{OutputPath: sbomPath, PkgManager: opts.PkgManager},
+		}); err != nil {
+			return res, err
+		}
+	}
+	if err := s.executor.Cleanup(ctx, domain.CleanupOptions{
+		Verbose:  opts.Verbose,
+		NoCache:  opts.NoCache,
+		Slim:     opts.Slim,
+		Prefixes: prefixes,
+	}); err != nil {
 		return res, err
 	}
 	return res, state.firstErr

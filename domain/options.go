@@ -10,12 +10,16 @@ type BuildOptions struct {
 	CacheDir     string
 	NoCache      bool
 	PkgManager   string
+	SBOMPath     string
+	Slim         bool
 }
 
 // CleanupOptions configure post-build cleanup.
 type CleanupOptions struct {
-	Verbose bool
-	NoCache bool
+	Verbose  bool
+	NoCache  bool
+	Slim     bool
+	Prefixes []string
 }
 
 // StepContext carries runtime state into a step executor.

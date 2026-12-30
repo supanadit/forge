@@ -10,6 +10,8 @@ type SourceInstall struct {
 	Prefix        string
 	Jobs          int
 	InstallTarget string
+	Version       string
+	License       string
 	Checksum      string
 	ChecksumType  string
 	Env           map[string]string
@@ -20,8 +22,10 @@ type SourceInstall struct {
 
 // BinaryInstall downloads a prebuilt binary and copies files into place.
 type BinaryInstall struct {
-	URL  string
-	Copy []CopySpec
+	URL     string
+	Version string
+	License string
+	Copy    []CopySpec
 }
 
 // CopySpec copies a file from an extracted archive to a destination.

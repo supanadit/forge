@@ -137,6 +137,14 @@ func (s *Service) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 }
 
 func (s *Service) runSourceInstall(ctx context.Context, src *domain.SourceInstall, sctx domain.StepContext, lookup interpolation.Lookup) (RunResult, error) {
+	prefix := interpolation.Replace(src.Prefix, lookup)
+	verifyChecks := interpolateVerify(src.Verify, lookup)
+	// Idempotency: when explicit verify assertions are already satisfied on
+	// disk, skip re-fetching, compiling, and installing.
+	if len(verifyChecks) > 0 && s.runtime.Verify(verifyChecks) == nil {
+		return RunResult{Prefix: prefix}, nil
+	}
+
 	url := interpolation.Replace(src.URL, lookup)
 	var sourceDir string
 	var err error
@@ -159,7 +167,6 @@ func (s *Service) runSourceInstall(ctx context.Context, src *domain.SourceInstal
 		return RunResult{}, err
 	}
 
-	prefix := interpolation.Replace(src.Prefix, lookup)
 	res := RunResult{SourceDir: sourceDir, Prefix: prefix}
 	env := buildStepEnv(src.Env, sctx.Vars, lookup)
 
@@ -202,8 +209,8 @@ func (s *Service) runSourceInstall(ctx context.Context, src *domain.SourceInstal
 		}
 	}
 
-	if len(src.Verify) > 0 {
-		if err := s.runtime.Verify(interpolateVerify(src.Verify, lookup)); err != nil {
+	if len(verifyChecks) > 0 {
+		if err := s.runtime.Verify(verifyChecks); err != nil {
 			return res, err
 		}
 	}
@@ -213,6 +220,16 @@ func (s *Service) runSourceInstall(ctx context.Context, src *domain.SourceInstal
 func (s *Service) runBinaryInstall(ctx context.Context, bin *domain.BinaryInstall, lookup interpolation.Lookup) error {
 	if bin.URL == "" {
 		return fmt.Errorf("binary install has no url")
+	}
+	// Idempotency: if all copy targets already exist on disk, skip download.
+	if len(bin.Copy) > 0 {
+		checks := make([]domain.VerifyCheck, len(bin.Copy))
+		for i, c := range bin.Copy {
+			checks[i] = domain.VerifyCheck{File: interpolation.Replace(c.To, lookup)}
+		}
+		if s.runtime.Verify(checks) == nil {
+			return nil
+		}
 	}
 	extractDir, err := s.fetcher.FetchArchive(ctx, domain.ArchiveFetch{
 		URL: interpolation.Replace(bin.URL, lookup),

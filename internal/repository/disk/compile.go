@@ -141,6 +141,9 @@ func (r *CompileRepository) buildMeson(ctx context.Context, req domain.CompileRe
 		return "", err
 	}
 	args := []string{"setup", buildDir, req.SourceDir}
+	if _, err := os.Stat(filepath.Join(buildDir, "meson-private")); err == nil {
+		args = append(args, "--reconfigure")
+	}
 	if req.Spec.Prefix != "" {
 		args = append(args, "--prefix="+req.Spec.Prefix)
 	}

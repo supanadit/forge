@@ -3,9 +3,15 @@ package step
 
 import (
 	"context"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/supanadit/forge/domain"
+	"github.com/supanadit/forge/pkg/process"
 )
 
 // Operations executes an ordered list of operations.
@@ -62,16 +68,58 @@ func (s *Service) Execute(ctx context.Context, st domain.Step, sctx domain.StepC
 	return res, nil
 }
 
-// Cleanup clears the fetch cache (when opts.NoCache is true) and runs the
-// package cleanup lifecycle.
+// Cleanup clears the fetch cache (when NoCache or Slim is set), runs the
+// package cleanup lifecycle, and when Slim is true prunes docs/static libs and
+// strips ELF debug symbols under installed prefixes.
 func (s *Service) Cleanup(ctx context.Context, opts domain.CleanupOptions) error {
-	if opts.NoCache && s.fetchCleaner != nil {
+	if (opts.NoCache || opts.Slim) && s.fetchCleaner != nil {
 		if err := s.fetchCleaner.ClearCache(); err != nil {
 			return err
 		}
 	}
 	if s.pkgCleaner != nil {
-		return s.pkgCleaner.Cleanup(ctx, opts.Verbose)
+		if err := s.pkgCleaner.Cleanup(ctx, opts.Verbose); err != nil {
+			return err
+		}
+	}
+	if opts.Slim {
+		slimPrefixes(ctx, opts.Prefixes)
 	}
 	return nil
+}
+
+func slimPrefixes(ctx context.Context, prefixes []string) {
+	stripBin, _ := exec.LookPath("strip")
+	for _, prefix := range prefixes {
+		if prefix == "" || prefix == "/" {
+			continue
+		}
+		for _, sub := range []string{"share/doc", "share/man", "share/info"} {
+			_ = os.RemoveAll(filepath.Join(prefix, sub))
+		}
+		_ = filepath.WalkDir(prefix, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			if strings.HasSuffix(p, ".a") || strings.HasSuffix(p, ".la") {
+				_ = os.Remove(p)
+				return nil
+			}
+			if stripBin != "" && isELF(p) {
+				_, _ = process.Quiet(ctx, exec.Command(stripBin, "--strip-unneeded", p))
+			}
+			return nil
+		})
+	}
+}
+
+func isELF(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var magic [4]byte
+	n, _ := f.Read(magic[:])
+	return n == 4 && magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F'
 }

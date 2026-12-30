@@ -34,8 +34,13 @@ packages:
     interfaces:
       ManifestSource:
       StepExecutor:
+  github.com/supanadit/forge/sbom:
+    interfaces:
+      SBOMManifestReader:
+      SBOMWriter:
   github.com/supanadit/forge/internal/cli:
     interfaces:
       BuildService:
       ValidateService:
       CacheCleaner:
+      SBOMService:

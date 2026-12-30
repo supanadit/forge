@@ -69,6 +69,7 @@ func mapSourceInstall(d *SourceInstallDTO) *domain.SourceInstall {
 	return &domain.SourceInstall{
 		Type: d.Type, URL: d.URL, Ref: d.Ref, Strategy: d.Strategy,
 		Flags: d.Flags, Prefix: d.Prefix, Jobs: d.Jobs, InstallTarget: d.InstallTarget,
+		Version: d.Version, License: d.License,
 		Checksum: d.Checksum, ChecksumType: d.ChecksumType,
 		Env: d.Env, Verify: mapVerify(d.Verify),
 		Before: mapOperations(d.Before),
@@ -77,7 +78,7 @@ func mapSourceInstall(d *SourceInstallDTO) *domain.SourceInstall {
 }
 
 func mapBinaryInstall(d *BinaryInstallDTO) *domain.BinaryInstall {
-	bi := &domain.BinaryInstall{URL: d.URL}
+	bi := &domain.BinaryInstall{URL: d.URL, Version: d.Version, License: d.License}
 	for _, c := range d.Copy {
 		bi.Copy = append(bi.Copy, domain.CopySpec{From: c.From, To: c.To, Mode: c.Mode})
 	}

@@ -24,6 +24,7 @@ import (
 	"github.com/supanadit/forge/operation"
 	"github.com/supanadit/forge/packages"
 	"github.com/supanadit/forge/pkg/packaging"
+	"github.com/supanadit/forge/sbom"
 	"github.com/supanadit/forge/step"
 	"github.com/supanadit/forge/validate"
 )
@@ -62,6 +63,7 @@ func main() {
 			fx.Annotate(disk.NewManifestRepository, fx.As(new(manifest.ManifestRepository))),
 			fx.Annotate(disk.NewFetchRepository, fx.As(new(fetch.FetchRepository))),
 			fx.Annotate(disk.NewCompileRepository, fx.As(new(compile.CompileRepository))),
+			fx.Annotate(disk.NewSBOMRepository, fx.As(new(sbom.SBOMWriter))),
 			fx.Annotate(posix.NewOperationRunner, fx.As(new(operation.Runtime))),
 			fx.Annotate(packaging.NewChecker, fx.As(new(cache.PackageChecker))),
 			fx.Annotate(func() (cache.CacheStore, error) { return disk.NewCacheStore(cacheDir) }),
@@ -87,6 +89,10 @@ func main() {
 			}),
 			fx.Annotate(func(s *manifest.Service) build.ManifestSource { return s }),
 			fx.Annotate(func(s *manifest.Service) validate.ManifestReader { return s }),
+			fx.Annotate(func(s *manifest.Service) sbom.SBOMManifestReader { return s }),
+			sbom.NewService,
+			fx.Annotate(func(s *sbom.Service) build.SBOMGenerator { return s }),
+			fx.Annotate(func(s *sbom.Service) cli.SBOMService { return s }),
 			fx.Annotate(build.NewService, fx.As(new(cli.BuildService))),
 			fx.Annotate(validate.NewService, fx.As(new(cli.ValidateService))),
 			fx.Annotate(func(svc *cache.Service) cli.CacheCleaner { return svc }),
@@ -97,6 +103,7 @@ func main() {
 			cli.NewBuildHandler,
 			cli.NewValidateHandler,
 			cli.NewCacheHandler,
+			cli.NewSBOMHandler,
 		),
 	)
 

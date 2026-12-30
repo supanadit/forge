@@ -59,17 +59,28 @@ func (s *Service) Install(ctx context.Context, op *domain.PackagesOp, sctx domai
 	var group string
 	if len(build) > 0 {
 		group = packaging.VirtualGroup(build)
-		if err := mgr.InstallBuild(ctx, group, build, sctx.Verbose); err != nil {
-			return err
+		if !allInstalled(mgr, build) {
+			if err := mgr.InstallBuild(ctx, group, build, sctx.Verbose); err != nil {
+				return err
+			}
 		}
 	}
-	if len(runtime) > 0 {
+	if len(runtime) > 0 && !allInstalled(mgr, runtime) {
 		if err := mgr.Install(ctx, runtime, sctx.Verbose); err != nil {
 			return err
 		}
 	}
 	s.record(pkgRecord{build: build, runtime: runtime, remove: remove, group: group})
 	return nil
+}
+
+func allInstalled(mgr packaging.Manager, pkgs []string) bool {
+	for _, p := range pkgs {
+		if !mgr.Installed(p) {
+			return false
+		}
+	}
+	return len(pkgs) > 0
 }
 
 // Cleanup executes the end-of-build package cleanup lifecycle once across all

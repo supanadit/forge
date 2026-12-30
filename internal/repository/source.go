@@ -10,6 +10,8 @@ type SourceInstallDTO struct {
 	Prefix        string            `toml:"prefix"`
 	Jobs          int               `toml:"jobs"`
 	InstallTarget string            `toml:"install_target"`
+	Version       string            `toml:"version"`
+	License       string            `toml:"license"`
 	Checksum      string            `toml:"checksum"`
 	ChecksumType  string            `toml:"checksum_type"`
 	Env           map[string]string `toml:"env"`
@@ -20,8 +22,10 @@ type SourceInstallDTO struct {
 
 // BinaryInstallDTO is the TOML representation of a binary_install op.
 type BinaryInstallDTO struct {
-	URL  string    `toml:"url"`
-	Copy []CopyDTO `toml:"copy"`
+	URL     string    `toml:"url"`
+	Version string    `toml:"version"`
+	License string    `toml:"license"`
+	Copy    []CopyDTO `toml:"copy"`
 }
 
 // VerifyCheckDTO asserts a file exists.

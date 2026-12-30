@@ -87,6 +87,7 @@ func TestValidate_SourceInstallChecksum(t *testing.T) {
 		{hex64, "", true},
 		{hex64 + "  file.tar.gz", "", true},
 		{"sha256:" + hex64, "", true},
+		{"${APR_SHA256}", "sha256", true},
 		{"deadbeef", "", false},
 		{"zzzz", "sha256", false},
 		{hex64, "sha512", false},
