@@ -1,9 +1,10 @@
+// Package cli is the terminal delivery layer for forge.
 package cli
 
 import (
 	"context"
 	"fmt"
-	"os"
+	"io"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -12,7 +13,6 @@ import (
 )
 
 // BuildService is the delivery's contract with the build use case.
-// The delivery owns this interface — it is NOT the build.Service struct.
 //
 //go:generate mockery --name BuildService
 type BuildService interface {
@@ -50,7 +50,6 @@ func (h *BuildHandler) buildCmd() *cobra.Command {
 
 func (h *BuildHandler) run(cmd *cobra.Command, args []string) error {
 	manifestPath := args[0]
-
 	parallel, _ := cmd.Flags().GetInt("parallel")
 	dryRun, _ := cmd.Flags().GetBool("dry-run")
 	failFast, _ := cmd.Flags().GetBool("fail-fast")
@@ -71,59 +70,43 @@ func (h *BuildHandler) run(cmd *cobra.Command, args []string) error {
 		PkgManager:   pkgManager,
 	}
 
-	fmt.Printf("🔨 Building %s\n", manifestPath)
-	if dryRun {
-		// Dry run needs only the plan; run with a stub that skips execution.
-		res, err := h.svc.Build(cmd.Context(), manifestPath, opts)
-		if err != nil {
-			return err
-		}
-		printBuildResult(res)
-		return nil
-	}
+	out := cmd.OutOrStdout()
+	fmt.Fprintf(out, "🔨 Building %s\n", manifestPath)
 
 	res, err := h.svc.Build(cmd.Context(), manifestPath, opts)
+	printBuildResult(out, res, err != nil)
 	if err != nil {
-		printBuildResult(res)
-		// Cleanup errors are not tied to any step, so print them explicitly so
-		// they're visible in CI logs (cobra only prints the error message, not
-		// its full chain, which can be truncated in BuildKit output).
-		fmt.Fprintf(os.Stderr, "\n❌ Build failed: %v\n", err)
+		fmt.Fprintf(cmd.ErrOrStderr(), "\n❌ Build failed: %v\n", err)
 		return err
 	}
-	printBuildResult(res)
 	return nil
 }
 
-func printBuildResult(res domain.BuildResult) {
+func printBuildResult(out io.Writer, res domain.BuildResult, failedBuild bool) {
+	var failed []domain.StepResult
 	for _, sr := range res.Steps {
 		switch sr.Status {
 		case domain.StepStatusSuccess:
-			fmt.Printf("  ✓ %s (%v)\n", sr.Name, sr.Duration.Round(time.Millisecond))
+			fmt.Fprintf(out, "  ✓ %s (%v)\n", sr.Name, sr.Duration.Round(time.Millisecond))
 		case domain.StepStatusFailed:
-			fmt.Printf("  ✗ %s (%v)\n", sr.Name, sr.Duration.Round(time.Millisecond))
+			fmt.Fprintf(out, "  ✗ %s (%v)\n", sr.Name, sr.Duration.Round(time.Millisecond))
+			failed = append(failed, sr)
 		case domain.StepStatusSkipped:
-			fmt.Printf("  - %s skipped\n", sr.Name)
+			fmt.Fprintf(out, "  - %s skipped\n", sr.Name)
 		case domain.StepStatusCached:
-			fmt.Printf("  ⚡ %s (cached)\n", sr.Name)
+			fmt.Fprintf(out, "  ⚡ %s (cached)\n", sr.Name)
 		default:
-			fmt.Printf("  ? %s (%v)\n", sr.Name, sr.Duration.Round(time.Millisecond))
+			fmt.Fprintf(out, "  ? %s (%v)\n", sr.Name, sr.Duration.Round(time.Millisecond))
 		}
 	}
-	fmt.Printf("✅ Build complete: %d steps in %v\n", len(res.Steps), res.TotalDuration.Round(time.Millisecond))
-
-	// Print every failed step's error at the end so it is visible even when
-	// parallel verbose output scrolled past the terminal buffer.
-	var failed []domain.StepResult
-	for _, sr := range res.Steps {
-		if sr.Status == domain.StepStatusFailed {
-			failed = append(failed, sr)
-		}
+	if !failedBuild && len(failed) == 0 {
+		fmt.Fprintf(out, "✅ Build complete: %d steps in %v\n", len(res.Steps), res.TotalDuration.Round(time.Millisecond))
+		return
 	}
 	if len(failed) > 0 {
-		fmt.Printf("\n❌ %d step(s) failed:\n", len(failed))
+		fmt.Fprintf(out, "\n❌ %d step(s) failed:\n", len(failed))
 		for _, sr := range failed {
-			fmt.Printf("  %s (%v): %v\n", sr.Name, sr.Duration.Round(time.Millisecond), sr.Err)
+			fmt.Fprintf(out, "  %s (%v): %v\n", sr.Name, sr.Duration.Round(time.Millisecond), sr.Err)
 		}
 	}
 }

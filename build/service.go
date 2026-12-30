@@ -1,14 +1,10 @@
-// Package build is the core use case: it orchestrates the full build of a
-// manifest, from loading through scheduling to parallel step execution.
-//
-// It owns the StepExecutor contract (the seam where the driver executes a
-// single step) and composes the manifest, scheduler, fetch, and builder use
-// cases. It is driver-agnostic: only app/main.go knows which driver backs the
-// StepExecutor interface.
+// Package build orchestrates manifest loading, topological scheduling,
+// parallel step execution, and post-build cleanup.
 package build
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -16,37 +12,39 @@ import (
 	"time"
 
 	"github.com/supanadit/forge/domain"
-	"github.com/supanadit/forge/manifest"
-	"github.com/supanadit/forge/scheduler"
+	"github.com/supanadit/forge/pkg/interpolation"
+	"github.com/supanadit/forge/pkg/topo"
 )
 
-// StepExecutor is the contract for executing a single build step.
-// Implementations live under internal/repository/<driver>/executor.go.
-type StepExecutor interface {
-	// Execute runs a single step and returns its result.
-	Execute(ctx context.Context, step domain.Step, sctx domain.StepContext) (domain.StepResult, error)
+// ManifestSource loads a resolved manifest from a path.
+//
+//go:generate mockery --name ManifestSource
+type ManifestSource interface {
+	Load(ctx context.Context, path string) (domain.Manifest, error)
 }
 
-// CachePruner is an optional interface a StepExecutor may implement to remove
-// cache entries for steps that no longer exist in the manifest.
-type CachePruner interface {
-	Prune(project string, validSteps map[string]bool)
+// StepExecutor runs steps, prunes stale cache entries, and performs cleanup.
+//
+//go:generate mockery --name StepExecutor
+type StepExecutor interface {
+	Execute(ctx context.Context, step domain.Step, sctx domain.StepContext) (domain.StepResult, error)
+	Prune(project, cacheDir string, validSteps map[string]bool) error
+	Cleanup(ctx context.Context, opts domain.CleanupOptions) error
 }
 
 // Service orchestrates the build pipeline.
 type Service struct {
-	manifest  *manifest.Service
-	scheduler *scheduler.Service
-	executor  StepExecutor
+	manifest ManifestSource
+	executor StepExecutor
 }
 
 // NewService creates a build service.
-func NewService(m *manifest.Service, s *scheduler.Service, e StepExecutor) *Service {
-	return &Service{manifest: m, scheduler: s, executor: e}
+func NewService(m ManifestSource, e StepExecutor) *Service {
+	return &Service{manifest: m, executor: e}
 }
 
-// Build loads the manifest, computes the execution plan, and executes the
-// steps in parallel levels while respecting depends_on ordering.
+// Build loads the manifest, plans execution order, and runs steps in parallel
+// levels respecting opts.Parallel and opts.FailFast.
 func (s *Service) Build(ctx context.Context, manifestPath string, opts domain.BuildOptions) (domain.BuildResult, error) {
 	start := time.Now()
 
@@ -56,112 +54,174 @@ func (s *Service) Build(ctx context.Context, manifestPath string, opts domain.Bu
 	}
 	opts.NoCache = opts.NoCache || m.Project.NoCache
 
-	plan, err := s.scheduler.Schedule(m.Steps)
+	plan, err := schedule(m.Steps)
 	if err != nil {
 		return domain.BuildResult{}, err
 	}
-
 	if opts.DryRun {
 		return domain.BuildResult{Steps: dryRunResults(plan), TotalDuration: time.Since(start)}, nil
 	}
 
 	byName := make(map[string]domain.Step, len(m.Steps))
+	valid := make(map[string]bool, len(m.Steps))
 	for _, st := range m.Steps {
 		byName[st.Name] = st
+		valid[st.Name] = true
 	}
 
-	// Prune cache entries for steps no longer in the manifest.
 	if !opts.NoCache {
-		if pruner, ok := s.executor.(CachePruner); ok {
-			valid := make(map[string]bool, len(byName))
-			for name := range byName {
-				valid[name] = true
-			}
-			pruner.Prune(m.Project.Name, valid)
-		}
+		_ = s.executor.Prune(m.Project.Name, opts.CacheDir, valid)
 	}
 
-	results := make([]domain.StepResult, 0, len(m.Steps))
-	previous := make(map[string]domain.StepResult, len(m.Steps))
 	vars := resolveVars(m.Vars, opts.VarOverrides)
+	state := &runState{
+		byName:   byName,
+		vars:     vars,
+		project:  m.Project.Name,
+		opts:     opts,
+		previous: make(map[string]domain.StepResult, len(m.Steps)),
+		failed:   make(map[string]bool),
+	}
 
-	var mu sync.Mutex
-	var firstErr error
-	stop := false
+	results := s.executePlan(ctx, plan, state)
+	res := domain.BuildResult{Steps: results, TotalDuration: time.Since(start)}
+
+	if opts.FailFast && state.firstErr != nil {
+		return res, state.firstErr
+	}
+	if err := s.executor.Cleanup(ctx, domain.CleanupOptions{Verbose: opts.Verbose, NoCache: opts.NoCache}); err != nil {
+		return res, err
+	}
+	return res, state.firstErr
+}
+
+type runState struct {
+	mu       sync.Mutex
+	byName   map[string]domain.Step
+	vars     map[string]string
+	project  string
+	opts     domain.BuildOptions
+	previous map[string]domain.StepResult
+	failed   map[string]bool
+	firstErr error
+	stop     bool
+}
+
+func (s *Service) executePlan(ctx context.Context, plan domain.ExecutionPlan, st *runState) []domain.StepResult {
+	results := make([]domain.StepResult, 0, len(plan.Order))
+	var sem chan struct{}
+	if st.opts.Parallel > 0 {
+		sem = make(chan struct{}, st.opts.Parallel)
+	}
 
 	for _, level := range plan.Levels {
-		if stop && opts.FailFast {
+		if st.shouldAbort() {
 			break
 		}
-
 		var wg sync.WaitGroup
 		levelResults := make([]domain.StepResult, len(level))
 		for i, name := range level {
 			wg.Add(1)
-			go func(i int, name string) {
+			go func(idx int, stepName string) {
 				defer wg.Done()
-				step := byName[name]
-
-				mu.Lock()
-				if stop {
-					mu.Unlock()
-					levelResults[i] = domain.StepResult{Name: name, Status: domain.StepStatusSkipped}
-					return
+				if sem != nil {
+					sem <- struct{}{}
+					defer func() { <-sem }()
 				}
-				prevCopy := make(map[string]domain.StepResult, len(previous))
-				for k, v := range previous {
-					prevCopy[k] = v
-				}
-				mu.Unlock()
-
-				if opts.Verbose {
-					fmt.Printf("  ▶ %s\n", name)
-				}
-sctx := domain.StepContext{
-				Vars:       vars,
-				Previous:   prevCopy,
-				Verbose:    opts.Verbose,
-				Project:    m.Project.Name,
-				CacheDir:   opts.CacheDir,
-				NoCache:    opts.NoCache,
-				PkgManager: opts.PkgManager,
-			}
-				res, err := s.executor.Execute(ctx, step, sctx)
-				if err != nil {
-					res.Status = domain.StepStatusFailed
-					res.Err = err
-				}
-				levelResults[i] = res
-
-				mu.Lock()
-				previous[name] = res
-				if res.Status == domain.StepStatusFailed {
-					if firstErr == nil {
-						firstErr = res.Err
-					}
-					stop = true
-				}
-				mu.Unlock()
+				levelResults[idx] = s.runOne(ctx, stepName, st)
 			}(i, name)
 		}
 		wg.Wait()
 		results = append(results, levelResults...)
 	}
-
-	if opts.FailFast && firstErr != nil {
-		return domain.BuildResult{Steps: results, TotalDuration: time.Since(start)}, firstErr
-	}
-
-	if cleaner, ok := s.executor.(interface{ RunCleanup(ctx context.Context, vars map[string]string, verbose bool, noCache bool) error }); ok {
-		if err := cleaner.RunCleanup(ctx, vars, opts.Verbose, opts.NoCache); err != nil {
-			return domain.BuildResult{Steps: results, TotalDuration: time.Since(start)}, err
-		}
-	}
-
-	return domain.BuildResult{Steps: results, TotalDuration: time.Since(start)}, nil
+	return results
 }
 
-// dryRunResults produces pending results for every step without executing.
+func (s *Service) runOne(ctx context.Context, name string, st *runState) domain.StepResult {
+	step := st.byName[name]
+	st.mu.Lock()
+	if st.stop || hasFailedDep(step.DependsOn, st.failed) {
+		st.mu.Unlock()
+		st.markFailed(name, nil, false)
+		return domain.StepResult{Name: name, Status: domain.StepStatusSkipped}
+	}
+	prevCopy := make(map[string]domain.StepResult, len(st.previous))
+	for k, v := range st.previous {
+		prevCopy[k] = v
+	}
+	st.mu.Unlock()
+
+	sctx := domain.StepContext{
+		Vars:       st.vars,
+		Previous:   prevCopy,
+		Verbose:    st.opts.Verbose,
+		Project:    st.project,
+		CacheDir:   st.opts.CacheDir,
+		NoCache:    st.opts.NoCache,
+		PkgManager: st.opts.PkgManager,
+	}
+	res, err := s.executor.Execute(ctx, step, sctx)
+	if err != nil {
+		res.Name = name
+		res.Status = domain.StepStatusFailed
+		res.Err = err
+		st.markFailed(name, err, st.opts.FailFast)
+		return res
+	}
+	st.mu.Lock()
+	st.previous[name] = res
+	st.mu.Unlock()
+	return res
+}
+
+func (st *runState) shouldAbort() bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.stop && st.opts.FailFast
+}
+
+func (st *runState) markFailed(name string, err error, triggerStop bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.failed[name] = true
+	if err != nil && st.firstErr == nil {
+		st.firstErr = err
+	}
+	if triggerStop {
+		st.stop = true
+	}
+}
+
+func hasFailedDep(deps []string, failed map[string]bool) bool {
+	for _, d := range deps {
+		if failed[d] {
+			return true
+		}
+	}
+	return false
+}
+
+func schedule(steps []domain.Step) (domain.ExecutionPlan, error) {
+	nodes := make([]topo.Node, len(steps))
+	for i, st := range steps {
+		nodes[i] = topo.Node{Name: st.Name, Deps: st.DependsOn}
+	}
+	plan, err := topo.Sort(nodes)
+	if err != nil {
+		switch {
+		case errors.Is(err, topo.ErrDuplicateNode):
+			return domain.ExecutionPlan{}, fmt.Errorf("%w: %v", domain.ErrDuplicateStep, err)
+		case errors.Is(err, topo.ErrUnknownDep):
+			return domain.ExecutionPlan{}, fmt.Errorf("%w: %v", domain.ErrUnknownDependency, err)
+		case errors.Is(err, topo.ErrCycle):
+			return domain.ExecutionPlan{}, fmt.Errorf("%w: %v", domain.ErrCircularDependency, err)
+		default:
+			return domain.ExecutionPlan{}, err
+		}
+	}
+	return domain.ExecutionPlan{Levels: plan.Levels, Order: plan.Order}, nil
+}
+
 func dryRunResults(plan domain.ExecutionPlan) []domain.StepResult {
 	res := make([]domain.StepResult, 0, len(plan.Order))
 	for _, name := range plan.Order {
@@ -170,22 +230,13 @@ func dryRunResults(plan domain.ExecutionPlan) []domain.StepResult {
 	return res
 }
 
-// resolveVars merges manifest vars, environment variables, and CLI overrides.
-// Precedence (lowest → highest): manifest vars → environment → -var overrides.
 func resolveVars(manifestVars map[string]string, overrides []string) map[string]string {
-	out := make(map[string]string, len(manifestVars)+len(overrides))
-	for k, v := range manifestVars {
-		out[k] = v
-	}
-	for _, kv := range os.Environ() {
-		if k, v, ok := strings.Cut(kv, "="); ok {
-			out[k] = v
-		}
-	}
+	envVars := interpolation.EnvToVars(os.Environ())
+	merged := interpolation.MergeVars(manifestVars, envVars)
 	for _, kv := range overrides {
 		if k, v, ok := strings.Cut(kv, "="); ok {
-			out[k] = v
+			merged[k] = v
 		}
 	}
-	return out
+	return merged
 }

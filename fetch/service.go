@@ -1,8 +1,4 @@
 // Package fetch is the use case for acquiring source code.
-//
-// It owns the FetchRepository contract (driver-agnostic) and exposes a Service
-// that fetches a git repository or a compressed archive into a local source
-// directory. The repository driver is injected and swappable.
 package fetch
 
 import (
@@ -12,16 +8,15 @@ import (
 )
 
 // FetchRepository is the contract for acquiring source trees.
-// Implementations live under internal/repository/<driver>/fetch.go.
+//
+//go:generate mockery --name FetchRepository
 type FetchRepository interface {
-	// FetchArchive downloads and extracts a compressed archive, returning the
-	// resolved source directory.
 	FetchArchive(ctx context.Context, spec domain.ArchiveFetch) (sourceDir string, err error)
-	// FetchGit clones a git repository, returning the resolved source directory.
 	FetchGit(ctx context.Context, spec domain.GitFetch, verbose bool) (sourceDir string, err error)
+	ClearCache() error
 }
 
-// Service is the fetch use case. It delegates to the injected repository.
+// Service is the fetch use case.
 type Service struct {
 	repo FetchRepository
 }
@@ -39,4 +34,9 @@ func (s *Service) FetchArchive(ctx context.Context, spec domain.ArchiveFetch) (s
 // FetchGit clones a git repository, returning the source dir.
 func (s *Service) FetchGit(ctx context.Context, spec domain.GitFetch, verbose bool) (string, error) {
 	return s.repo.FetchGit(ctx, spec, verbose)
+}
+
+// ClearCache removes downloaded archives and extracted source trees.
+func (s *Service) ClearCache() error {
+	return s.repo.ClearCache()
 }

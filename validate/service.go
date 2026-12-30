@@ -1,63 +1,36 @@
-// Package validate is a pure use case that checks a manifest is well-formed
-// without executing any of its steps.
-//
-// It has no repository of its own: it composes the manifest use case to load
-// the resolved manifest, then runs pure validation logic (schema checks,
-// dependency resolution, cycle detection) reusing the scheduler use case.
+// Package validate checks a manifest is well-formed without executing steps.
 package validate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/supanadit/forge/domain"
-	"github.com/supanadit/forge/internal/repository/disk"
-	"github.com/supanadit/forge/manifest"
-	"github.com/supanadit/forge/scheduler"
+	"github.com/supanadit/forge/pkg/checksum"
+	"github.com/supanadit/forge/pkg/topo"
 )
 
-// isHexDigest reports whether s is a non-empty, even-length hex string.
-func isHexDigest(s string) bool {
-	if s == "" || len(s)%2 != 0 {
-		return false
-	}
-	for _, r := range s {
-		switch {
-		case r >= '0' && r <= '9', r >= 'a' && r <= 'f', r >= 'A' && r <= 'F':
-		default:
-			return false
-		}
-	}
-	return true
-}
-
-// checksumAlgoForLen infers the algorithm from a digest's hex length when the
-// manifest did not name one explicitly.
-func checksumAlgoForLen(n int) string {
-	switch n {
-	case 32:
-		return "md5"
-	case 64:
-		return "sha256"
-	default:
-		return ""
-	}
+// ManifestReader loads a resolved manifest from a path.
+//
+//go:generate mockery --name ManifestReader
+type ManifestReader interface {
+	Load(ctx context.Context, path string) (domain.Manifest, error)
 }
 
 // Service validates manifests without executing them.
 type Service struct {
-	manifest  *manifest.Service
-	scheduler *scheduler.Service
+	reader ManifestReader
 }
 
 // NewService creates a validate service.
-func NewService(m *manifest.Service, s *scheduler.Service) *Service {
-	return &Service{manifest: m, scheduler: s}
+func NewService(r ManifestReader) *Service {
+	return &Service{reader: r}
 }
 
 // Validate loads the manifest at path and checks it for structural problems.
 func (s *Service) Validate(ctx context.Context, path string) (domain.ValidationResult, error) {
-	m, err := s.manifest.Load(ctx, path)
+	m, err := s.reader.Load(ctx, path)
 	if err != nil {
 		return domain.ValidationResult{}, err
 	}
@@ -67,50 +40,103 @@ func (s *Service) Validate(ctx context.Context, path string) (domain.ValidationR
 		IncludeCount: len(m.Includes),
 	}
 
-	// Schema checks per step.
 	for _, st := range m.Steps {
 		if st.Name == "" {
 			res.Errors = append(res.Errors, "step has an empty name")
 		}
 		if len(st.Ops) == 0 {
 			res.Errors = append(res.Errors, fmt.Sprintf("step %q has no operations", st.Name))
+			continue
 		}
-		for _, op := range st.Ops {
-			if op.Packages != nil {
-				if len(op.Packages.Build) == 0 && len(op.Packages.Runtime) == 0 && len(op.Packages.Remove) == 0 && len(op.Packages.Conditional) == 0 {
-					res.Errors = append(res.Errors, fmt.Sprintf("step %q: packages op requires build, runtime, remove, or conditional packages", st.Name))
-				}
-			}
-			if src := op.SourceInstall; src != nil && src.Checksum != "" {
-				checksum := disk.NormalizeChecksum(src.Checksum)
-				if !isHexDigest(checksum) {
-					res.Errors = append(res.Errors, fmt.Sprintf("step %q: source_install checksum %q is not a valid digest", st.Name, src.Checksum))
-				} else {
-					algo := src.ChecksumType
-					if algo == "" {
-						algo = checksumAlgoForLen(len(checksum))
-					}
-					switch algo {
-					case "sha256":
-						if len(checksum) != 64 {
-							res.Errors = append(res.Errors, fmt.Sprintf("step %q: sha256 checksum has %d hex chars, want 64", st.Name, len(checksum)))
-						}
-					case "md5":
-						if len(checksum) != 32 {
-							res.Errors = append(res.Errors, fmt.Sprintf("step %q: md5 checksum has %d hex chars, want 32", st.Name, len(checksum)))
-						}
-					default:
-						res.Errors = append(res.Errors, fmt.Sprintf("step %q: unsupported checksum_type %q (want sha256 or md5)", st.Name, src.ChecksumType))
-					}
-				}
-			}
-		}
+		validateOps(st.Name, st.Ops, &res)
 	}
 
-	// Dependency / cycle checks via the scheduler.
-	if _, err := s.scheduler.Schedule(m.Steps); err != nil {
+	if err := checkGraph(m.Steps); err != nil {
 		res.Errors = append(res.Errors, err.Error())
 	}
-
 	return res, nil
+}
+
+func validateOps(stepName string, ops []domain.Operation, res *domain.ValidationResult) {
+	for _, op := range ops {
+		if op.Packages != nil {
+			validatePackages(stepName, op.Packages, res)
+		}
+		if src := op.SourceInstall; src != nil {
+			if src.Checksum != "" {
+				if err := checksum.ValidateFormat(src.Checksum, src.ChecksumType); err != nil {
+					res.Errors = append(res.Errors, fmt.Sprintf("step %q: %s", stepName, err.Error()))
+				}
+			}
+			validateOps(stepName, src.Before, res)
+			validateOps(stepName, src.After, res)
+		}
+	}
+}
+
+func validatePackages(stepName string, p *domain.PackagesOp, res *domain.ValidationResult) {
+	if len(p.Build) == 0 && len(p.Runtime) == 0 && len(p.Remove) == 0 && len(p.Conditional) == 0 {
+		res.Errors = append(res.Errors, fmt.Sprintf("step %q: packages op requires build, runtime, remove, or conditional packages", stepName))
+		return
+	}
+	build := toSet(p.Build)
+	runtime := toSet(p.Runtime)
+	remove := toSet(p.Remove)
+	for pkg := range build {
+		if runtime[pkg] {
+			res.Errors = append(res.Errors, fmt.Sprintf("step %q: package %q appears in both build and runtime", stepName, pkg))
+		}
+		if remove[pkg] {
+			res.Errors = append(res.Errors, fmt.Sprintf("step %q: package %q appears in both build and remove", stepName, pkg))
+		}
+	}
+	for pkg := range runtime {
+		if remove[pkg] {
+			res.Errors = append(res.Errors, fmt.Sprintf("step %q: package %q appears in both runtime and remove", stepName, pkg))
+		}
+	}
+	for _, c := range p.Conditional {
+		if c.Category != "build" && c.Category != "runtime" {
+			res.Errors = append(res.Errors, fmt.Sprintf("step %q: package conditional category must be \"build\" or \"runtime\", got %q", stepName, c.Category))
+			continue
+		}
+		allowed := build
+		if c.Category == "runtime" {
+			allowed = runtime
+		}
+		for _, pkg := range c.Packages {
+			if !allowed[pkg] {
+				res.Errors = append(res.Errors, fmt.Sprintf("step %q: conditional package %q is not listed in %s", stepName, pkg, c.Category))
+			}
+		}
+	}
+}
+
+func toSet(items []string) map[string]bool {
+	s := make(map[string]bool, len(items))
+	for _, it := range items {
+		s[it] = true
+	}
+	return s
+}
+
+func checkGraph(steps []domain.Step) error {
+	nodes := make([]topo.Node, len(steps))
+	for i, st := range steps {
+		nodes[i] = topo.Node{Name: st.Name, Deps: st.DependsOn}
+	}
+	_, err := topo.Sort(nodes)
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, topo.ErrDuplicateNode):
+		return fmt.Errorf("%w: %v", domain.ErrDuplicateStep, err)
+	case errors.Is(err, topo.ErrUnknownDep):
+		return fmt.Errorf("%w: %v", domain.ErrUnknownDependency, err)
+	case errors.Is(err, topo.ErrCycle):
+		return fmt.Errorf("%w: %v", domain.ErrCircularDependency, err)
+	default:
+		return err
+	}
 }

@@ -13,8 +13,6 @@ var (
 	ErrUnknownStepKind = errors.New("unknown step kind")
 	// ErrStepFailed is returned when a build step fails.
 	ErrStepFailed = errors.New("step failed")
-	// ErrUnknownIncludeGroup is returned when a step references an unregistered group.
-	ErrUnknownIncludeGroup = errors.New("unknown include group")
 	// ErrUnknownDependency is returned when depends_on references a missing step.
 	ErrUnknownDependency = errors.New("unknown step dependency")
 	// ErrDuplicateStep is returned when two steps share a name.

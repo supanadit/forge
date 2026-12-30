@@ -7,14 +7,10 @@ import (
 )
 
 // CacheCleaner is the delivery's contract for cache maintenance operations.
-// The delivery owns this interface; it is NOT the cache.Service struct.
 //
 //go:generate mockery --name CacheCleaner
 type CacheCleaner interface {
-	// Prune removes cache entries for a project. When validSteps is non-nil,
-	// only entries whose step names are not in the set are removed.
 	Prune(project string, validSteps map[string]bool) error
-	// List returns the cache entry paths for a project.
 	List(project string) ([]string, error)
 }
 
@@ -58,7 +54,7 @@ func (h *CacheHandler) runClean(cmd *cobra.Command, _ []string) error {
 	if err := h.svc.Prune(project, nil); err != nil {
 		return err
 	}
-	fmt.Printf("🧹 Removed cache entries for project %q\n", project)
+	fmt.Fprintf(cmd.OutOrStdout(), "🧹 Removed cache entries for project %q\n", project)
 	return nil
 }
 
@@ -72,11 +68,11 @@ func (h *CacheHandler) runList(cmd *cobra.Command, _ []string) error {
 		return err
 	}
 	if len(entries) == 0 {
-		fmt.Printf("no cached steps for project %q\n", project)
+		fmt.Fprintf(cmd.OutOrStdout(), "no cached steps for project %q\n", project)
 		return nil
 	}
 	for _, e := range entries {
-		fmt.Println(e)
+		fmt.Fprintln(cmd.OutOrStdout(), e)
 	}
 	return nil
 }

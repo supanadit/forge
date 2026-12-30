@@ -12,11 +12,27 @@ packages:
   github.com/supanadit/forge/fetch:
     interfaces:
       FetchRepository:
-  github.com/supanadit/forge/builder:
+  github.com/supanadit/forge/compile:
     interfaces:
-      BuildRepository:
+      CompileRepository:
+  github.com/supanadit/forge/operation:
+    interfaces:
+      Runtime:
+      PackageInstaller:
+  github.com/supanadit/forge/step:
+    interfaces:
+      Operations:
+      Cleaner:
+  github.com/supanadit/forge/cache:
+    interfaces:
+      CacheStore:
+      PackageChecker:
+  github.com/supanadit/forge/validate:
+    interfaces:
+      ManifestReader:
   github.com/supanadit/forge/build:
     interfaces:
+      ManifestSource:
       StepExecutor:
   github.com/supanadit/forge/internal/cli:
     interfaces:

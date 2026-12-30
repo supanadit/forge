@@ -1,0 +1,88 @@
+package operation
+
+import (
+	"context"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+
+	"github.com/supanadit/forge/domain"
+	"github.com/supanadit/forge/operation/mocks"
+)
+
+type stubFetcher struct{ dir string }
+
+func (s stubFetcher) FetchArchive(context.Context, domain.ArchiveFetch) (string, error) {
+	return s.dir, nil
+}
+func (s stubFetcher) FetchGit(context.Context, domain.GitFetch, bool) (string, error) {
+	return s.dir, nil
+}
+
+type stubCompiler struct {
+	gotCompile domain.CompileRequest
+	gotInstall domain.InstallRequest
+}
+
+func (s *stubCompiler) Build(_ context.Context, req domain.CompileRequest) (domain.CompileResult, error) {
+	s.gotCompile = req
+	return domain.CompileResult{BuildDir: req.SourceDir + "/build", Strategy: domain.BuildStrategyMeson}, nil
+}
+func (s *stubCompiler) Install(_ context.Context, req domain.InstallRequest) error {
+	s.gotInstall = req
+	return nil
+}
+
+func TestRun_InterpolatesSourcePrefixAndPassesDetectedStrategyAndEnv(t *testing.T) {
+	rt := new(mocks.Runtime)
+	pk := new(mocks.PackageInstaller)
+	comp := &stubCompiler{}
+
+	svc := NewService(rt, pk, stubFetcher{dir: "/src"}, comp)
+	sctx := domain.StepContext{
+		Vars: map[string]string{"VER": "1.2"},
+		Previous: map[string]domain.StepResult{
+			"apr": {Prefix: "/opt/apr"},
+		},
+	}
+
+	res, err := svc.Run(context.Background(), RunRequest{
+		Ops: []domain.Operation{{SourceInstall: &domain.SourceInstall{
+			Type:     "archive",
+			URL:      "https://example.com/app-${VER}.tar.gz",
+			Strategy: "detect",
+			Prefix:   "/opt/app-${VER}",
+			Flags:    []string{"--with-apr=${step:apr.prefix}"},
+		}}},
+		Context: sctx,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "/src", res.SourceDir)
+	assert.Equal(t, "/opt/app-1.2", res.Prefix)
+	assert.Equal(t, "/opt/app-1.2", comp.gotCompile.Spec.Prefix)
+	assert.Equal(t, []string{"--with-apr=/opt/apr"}, comp.gotCompile.Spec.Flags)
+	assert.Equal(t, domain.BuildStrategyMeson, comp.gotInstall.Spec.Strategy)
+	assert.NotEmpty(t, comp.gotInstall.Env)
+}
+
+func TestRun_InterpolatesUserAndFS(t *testing.T) {
+	rt := new(mocks.Runtime)
+	pk := new(mocks.PackageInstaller)
+	rt.On("RunUser", mock.Anything, &domain.UserOp{Name: "appuser", Shell: "/bin/sh"}, false).Return(nil).Once()
+	rt.On("RunFS", mock.Anything, mock.MatchedBy(func(r domain.ExecRequest) bool {
+		return len(r.Op.Mkdir) == 1 && r.Op.Mkdir[0].Path == "/opt/appuser"
+	})).Return(nil).Once()
+
+	svc := NewService(rt, pk, stubFetcher{}, &stubCompiler{})
+	_, err := svc.Run(context.Background(), RunRequest{
+		Ops: []domain.Operation{
+			{User: &domain.UserOp{Name: "${USER_NAME}", Shell: "/bin/sh"}},
+			{Mkdir: []domain.MkdirOp{{Path: "/opt/${USER_NAME}"}}},
+		},
+		Context: domain.StepContext{Vars: map[string]string{"USER_NAME": "appuser"}},
+	})
+	require.NoError(t, err)
+	rt.AssertExpectations(t)
+}

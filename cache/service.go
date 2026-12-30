@@ -1,219 +1,170 @@
+// Package cache manages step-level build caching, content-key hashing, and
+// artifact restoration through consumer-owned storage and verification ports.
 package cache
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
-	"strings"
+	"sort"
 
 	"github.com/supanadit/forge/domain"
+	"github.com/supanadit/forge/pkg/interpolation"
+	"github.com/supanadit/forge/pkg/version"
 )
 
-// CacheFile is the persisted metadata for a cached step. It stores the step's
-// name, content hash, status, any reusable outputs (SourceDir/Prefix), and the
-// automatically discovered filesystem paths (Outputs) the step produced, so a
-// later run can verify — and, via artifacts, restore — a cached result
-// without re-executing the step.
-type CacheFile struct {
-	Name      string            `json:"name"`
-	Key       string            `json:"key"`
-	Status    string            `json:"status"`
-	SourceDir string            `json:"source_dir,omitempty"`
-	Prefix    string            `json:"prefix,omitempty"`
-	Deps      map[string]string `json:"deps,omitempty"`
-	Outputs   []string          `json:"outputs,omitempty"`
+// CacheStore persists cache metadata entries and artifact archives.
+//
+//go:generate mockery --name CacheStore
+type CacheStore interface {
+	Lookup(ref domain.CacheRef) (domain.CacheEntry, bool)
+	Save(ref domain.CacheRef, entry domain.CacheEntry) error
+	Prune(dir, project string, validSteps map[string]bool) error
+	List(dir, project string) ([]string, error)
+	SaveArtifact(ctx context.Context, ref domain.CacheRef, paths []string) error
+	RestoreArtifact(ctx context.Context, ref domain.CacheRef) error
 }
 
-// PackageChecker reports whether a package is installed on the current OS. It
-// is the cache's port for verifying package-install steps without knowing the
-// concrete package manager; the disk driver provides the implementation. A
-// nil checker makes package steps unverifiable, so they safely re-execute.
+// PackageChecker reports whether a package is installed on the current OS.
+//
+//go:generate mockery --name PackageChecker
 type PackageChecker interface {
 	Installed(pkg string) bool
 }
 
-// Service manages the build cache: reading/writing cache files, validating
-// cache hits, and pruning orphaned entries for a project.
+// StepRunner is the underlying step executor wrapped by CachedExecutor.
+type StepRunner interface {
+	Execute(ctx context.Context, step domain.Step, sctx domain.StepContext) (domain.StepResult, error)
+	Cleanup(ctx context.Context, opts domain.CleanupOptions) error
+}
+
+// Service manages cache maintenance and exposes the store for CachedExecutor.
 type Service struct {
-	dir     string
+	store   CacheStore
 	checker PackageChecker
 }
 
-// New creates a cache service rooted at dir. If dir is empty, it returns an
-// error so callers can default to the standard location.
-func New(dir string) (*Service, error) {
-	return NewWithChecker(dir, nil)
+// NewService creates a cache service backed by store and optional checker.
+func NewService(store CacheStore, checker PackageChecker) *Service {
+	return &Service{store: store, checker: checker}
 }
 
-// NewWithChecker creates a cache service rooted at dir with an optional
-// package checker used to verify package-install steps.
-func NewWithChecker(dir string, checker PackageChecker) (*Service, error) {
-	if dir == "" {
-		return nil, fmt.Errorf("cache dir is empty")
-	}
-	return &Service{dir: dir, checker: checker}, nil
-}
-
-// withDir returns a cache service rooted at dir preserving the checker, used
-// when a per-build cache-dir override requires a fresh service.
-func (s *Service) withDir(dir string) (*Service, error) {
-	if dir == "" {
-		return s, nil
-	}
-	return &Service{dir: dir, checker: s.checker}, nil
-}
-
-// projectDir returns the cache directory for a project name.
-func (s *Service) projectDir(project string) string {
-	return filepath.Join(s.dir, project)
-}
-
-// StepPath returns the cache file path for a step name and key.
-func (s *Service) StepPath(project, name, key string) string {
-	return filepath.Join(s.projectDir(project), name+"."+key+".json")
-}
-
-// Lookup returns the cached result for a step, if present and matching the key.
-func (s *Service) Lookup(project, name, key string) (CacheFile, bool) {
-	path := s.StepPath(project, name, key)
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return CacheFile{}, false
-	}
-	var cf CacheFile
-	if err := json.Unmarshal(data, &cf); err != nil {
-		return CacheFile{}, false
-	}
-	if cf.Key != key || cf.Status != string(domain.StepStatusSuccess) {
-		return CacheFile{}, false
-	}
-	return cf, true
-}
-
-// Save writes a cache file for a step.
-func (s *Service) Save(project, name, key string, cf CacheFile) error {
-	dir := s.projectDir(project)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	cf.Name = name
-	cf.Key = key
-	cf.Status = string(domain.StepStatusSuccess)
-	data, err := json.MarshalIndent(cf, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(s.StepPath(project, name, key), data, 0o644)
-}
-
-// Prune removes cache files and artifact tarballs for steps that no longer
-// exist in the manifest, keeping the cache directory clean without deleting
-// other projects' entries. A nil validSteps removes everything for the
-// project.
+// Prune removes cache entries for steps not in validSteps (all when nil).
 func (s *Service) Prune(project string, validSteps map[string]bool) error {
-	dir := s.projectDir(project)
-	entries, err := os.ReadDir(dir)
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		name := stepNameFromFile(e.Name())
-		if validSteps == nil || !validSteps[name] {
-			_ = os.Remove(filepath.Join(dir, e.Name()))
-		}
-	}
-
-	artDir := s.artifactDir(project)
-	artEntries, err := os.ReadDir(artDir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-	for _, e := range artEntries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), artifactSuffix) {
-			continue
-		}
-		base := strings.TrimSuffix(e.Name(), artifactSuffix)
-		name := base
-		if j := strings.LastIndex(base, "."); j >= 0 {
-			name = base[:j]
-		}
-		if validSteps == nil || !validSteps[name] {
-			_ = os.Remove(filepath.Join(artDir, e.Name()))
-		}
-	}
-	return nil
+	return s.store.Prune("", project, validSteps)
 }
 
-// stepNameFromFile extracts the step name from "<name>.<key>.json".
-func stepNameFromFile(filename string) string {
-	if i := strings.LastIndex(filename, "."); i > 0 {
-		// strip ".json", then strip ".<key>"
-		base := filename[:i]
-		if j := strings.LastIndex(base, "."); j >= 0 {
-			return base[:j]
-		}
-		return base
-	}
-	return filename
-}
-
-// List returns the cache file paths for a project.
+// List returns cache entry paths for a project.
 func (s *Service) List(project string) ([]string, error) {
-	dir := s.projectDir(project)
-	entries, err := os.ReadDir(dir)
-	if os.IsNotExist(err) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	var out []string
-	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
-			out = append(out, filepath.Join(dir, e.Name()))
-		}
-	}
-	return out, nil
+	return s.store.List("", project)
 }
 
-// Verify checks whether a cached step's outputs are still present on disk, so
-// a cache hit is only trusted if the step's effects actually exist (e.g. in
-// Docker where a layer rebuild may have removed installed files).
-//
-// Verification is inferred — no manual cache declarations:
-//   - If the entry recorded Outputs (auto-discovered shell side effects),
-//     those paths are authoritative.
-//   - Otherwise the install op (if any) verifies via its declared outputs:
-//     packages via the package checker, source via Verify paths / prefix,
-//     binary via copy destinations.
-func Verify(step domain.Step, cf CacheFile, checker PackageChecker) bool {
-	if len(cf.Outputs) > 0 {
-		return pathsExist(cf.Outputs)
+// CachedExecutor wraps a StepRunner with content-addressed caching and
+// artifact restore.
+type CachedExecutor struct {
+	inner StepRunner
+	cache *Service
+}
+
+// NewCachedExecutor wraps inner with cache svc.
+func NewCachedExecutor(inner StepRunner, svc *Service) *CachedExecutor {
+	return &CachedExecutor{inner: inner, cache: svc}
+}
+
+// Execute checks the cache before running step, restoring artifacts if the
+// filesystem was reset.
+func (e *CachedExecutor) Execute(ctx context.Context, step domain.Step, sctx domain.StepContext) (domain.StepResult, error) {
+	if sctx.NoCache || !Cacheable(step) {
+		return e.exec(ctx, step, sctx)
 	}
+	deps := SortedDeps(step, sctx.Previous)
+	key := ComputeKey(step, sctx.Vars, deps)
+	ref := domain.CacheRef{Dir: sctx.CacheDir, Project: sctx.Project, Name: step.Name, Key: key}
+
+	if entry, ok := e.cache.store.Lookup(ref); ok {
+		if Verify(step, entry, sctx, e.cache.checker) {
+			return cachedResult(step.Name, entry, key), nil
+		}
+		if err := e.cache.store.RestoreArtifact(ctx, ref); err == nil && Verify(step, entry, sctx, e.cache.checker) {
+			return cachedResult(step.Name, entry, key), nil
+		}
+	}
+
+	res, err := e.exec(ctx, step, sctx)
+	if err != nil {
+		return res, err
+	}
+	res.CacheKey = key
+	if res.Status == domain.StepStatusSuccess {
+		_ = e.cache.store.Save(ref, domain.CacheEntry{
+			SourceDir: res.SourceDir, Prefix: res.Prefix, Deps: deps, Outputs: res.Outputs,
+		})
+		paths := res.Outputs
+		if len(paths) == 0 {
+			paths = OutputPaths(step, sctx)
+		}
+		_ = e.cache.store.SaveArtifact(ctx, ref, paths)
+	}
+	return res, nil
+}
+
+// Prune removes stale cache entries for a project, honoring cacheDir override.
+func (e *CachedExecutor) Prune(project, cacheDir string, validSteps map[string]bool) error {
+	return e.cache.store.Prune(cacheDir, project, validSteps)
+}
+
+// Cleanup forwards post-build cleanup to the underlying runner.
+func (e *CachedExecutor) Cleanup(ctx context.Context, opts domain.CleanupOptions) error {
+	return e.inner.Cleanup(ctx, opts)
+}
+
+func (e *CachedExecutor) exec(ctx context.Context, step domain.Step, sctx domain.StepContext) (domain.StepResult, error) {
+	res, err := e.inner.Execute(ctx, step, sctx)
+	if err != nil {
+		return res, fmt.Errorf("step %q: %w", step.Name, err)
+	}
+	return res, nil
+}
+
+func cachedResult(name string, entry domain.CacheEntry, key string) domain.StepResult {
+	return domain.StepResult{
+		Name: name, Status: domain.StepStatusCached, SourceDir: entry.SourceDir,
+		Prefix: entry.Prefix, Outputs: entry.Outputs, CacheKey: key,
+	}
+}
+
+// Cacheable reports whether a step can be cached.
+func Cacheable(step domain.Step) bool { return len(step.Ops) > 0 }
+
+// Verify checks whether all recorded or inferred outputs for step still exist.
+func Verify(step domain.Step, entry domain.CacheEntry, sctx domain.StepContext, checker PackageChecker) bool {
+	if len(entry.Outputs) > 0 {
+		return allPathsExist(entry.Outputs)
+	}
+	lookup := interpolation.EnvLookup(sctx.Vars)
+	checked := false
 	for _, op := range step.Ops {
 		if op.Packages == nil && op.SourceInstall == nil && op.BinaryInstall == nil {
 			continue
 		}
-		return installVerified(op, checker)
+		checked = true
+		if !verifyOp(op, lookup, sctx.Vars, checker) {
+			return false
+		}
 	}
-	return false
+	return checked
 }
 
-func installVerified(op domain.Operation, checker PackageChecker) bool {
+func verifyOp(op domain.Operation, lookup interpolation.Lookup, vars map[string]string, checker PackageChecker) bool {
 	if op.Packages != nil {
-		// package installs verify via the package manager's database:
-		// build + runtime (remove packages are absent by design).
-		pkgs := append([]string{}, op.Packages.Build...)
-		pkgs = append(pkgs, op.Packages.Runtime...)
-		for _, pkg := range pkgs {
-			if !packageInstalled(checker, pkg) {
+		if checker == nil {
+			return false
+		}
+		for _, pkg := range runtimePackages(op.Packages, vars) {
+			if !checker.Installed(pkg) {
 				return false
 			}
 		}
@@ -221,102 +172,64 @@ func installVerified(op domain.Operation, checker PackageChecker) bool {
 	}
 	if op.SourceInstall != nil {
 		if len(op.SourceInstall.Verify) > 0 {
-			return allFilesExist(verifyPaths(op.SourceInstall.Verify))
+			for _, v := range op.SourceInstall.Verify {
+				if !pathExists(interpolation.Replace(v.File, lookup)) {
+					return false
+				}
+			}
+			return true
 		}
 		if op.SourceInstall.Prefix != "" {
-			return dirNonEmpty(op.SourceInstall.Prefix)
+			return dirNonEmpty(interpolation.Replace(op.SourceInstall.Prefix, lookup))
 		}
 		return false
 	}
 	if op.BinaryInstall != nil && len(op.BinaryInstall.Copy) > 0 {
-		dests := make([]string, 0, len(op.BinaryInstall.Copy))
 		for _, c := range op.BinaryInstall.Copy {
-			dests = append(dests, c.To)
+			if !pathExists(interpolation.Replace(c.To, lookup)) {
+				return false
+			}
 		}
-		return allFilesExist(dests)
+		return true
 	}
 	return false
 }
 
-func packageInstalled(checker PackageChecker, pkg string) bool {
-	return checker != nil && checker.Installed(pkg)
-}
-
-// OutputPaths returns the filesystem paths a successful step is expected to
-// produce, used both for cache verification and for artifact persistence.
-// Raw-shell ops return nil here — their outputs come from the automatic
-// snapshot diff and travel through CacheFile.Outputs instead. Package installs
-// have no static output paths.
-func OutputPaths(step domain.Step) []string {
-	for _, op := range step.Ops {
-		if op.SourceInstall != nil {
-			var out []string
-			out = append(out, verifyPaths(op.SourceInstall.Verify)...)
-			if op.SourceInstall.Prefix != "" {
-				out = append(out, op.SourceInstall.Prefix)
+func runtimePackages(p *domain.PackagesOp, vars map[string]string) []string {
+	out := append([]string{}, p.Runtime...)
+	for _, c := range p.Conditional {
+		if c.Category == "runtime" {
+			if val, ok := vars[c.When.Var]; ok && evalCondition(c.When, val) {
+				out = append(out, c.Packages...)
 			}
-			return out
 		}
-		if op.BinaryInstall != nil {
-			var out []string
-			for _, c := range op.BinaryInstall.Copy {
-				out = append(out, c.To)
-			}
-			return out
-		}
-		if op.Packages != nil {
-			return nil
-		}
-	}
-	return nil
-}
-
-// Cacheable reports whether a step can be cached at all (independent of
-// whether a valid cache entry currently exists). A step is cacheable if it
-// has operations.
-func Cacheable(step domain.Step) bool {
-	return len(step.Ops) > 0
-}
-
-func verifyPaths(checks []domain.VerifyCheck) []string {
-	if len(checks) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(checks))
-	for _, c := range checks {
-		out = append(out, c.File)
 	}
 	return out
 }
 
-func pathsExist(paths []string) bool {
-	return allFilesExist(paths)
-}
-
-func allFilesExist(paths []string) bool {
-	for _, p := range paths {
-		if !fileExists(p) {
-			return false
+// OutputPaths returns all static filesystem paths produced by step's ops.
+func OutputPaths(step domain.Step, sctx domain.StepContext) []string {
+	lookup := interpolation.EnvLookup(sctx.Vars)
+	var out []string
+	for _, op := range step.Ops {
+		if op.SourceInstall != nil {
+			for _, v := range op.SourceInstall.Verify {
+				out = append(out, interpolation.Replace(v.File, lookup))
+			}
+			if op.SourceInstall.Prefix != "" {
+				out = append(out, interpolation.Replace(op.SourceInstall.Prefix, lookup))
+			}
+		}
+		if op.BinaryInstall != nil {
+			for _, c := range op.BinaryInstall.Copy {
+				out = append(out, interpolation.Replace(c.To, lookup))
+			}
 		}
 	}
-	return true
+	return out
 }
 
-func fileExists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
-}
-
-func dirNonEmpty(path string) bool {
-	entries, err := os.ReadDir(path)
-	if err != nil {
-		return false
-	}
-	return len(entries) > 0
-}
-
-// SortedDeps returns the cache keys of a step's dependencies in deterministic
-// order, for embedding in the step's cache key.
+// SortedDeps returns the cache keys of step's dependencies.
 func SortedDeps(step domain.Step, previous map[string]domain.StepResult) map[string]string {
 	deps := make(map[string]string, len(step.DependsOn))
 	for _, dep := range step.DependsOn {
@@ -325,4 +238,92 @@ func SortedDeps(step domain.Step, previous map[string]domain.StepResult) map[str
 		}
 	}
 	return deps
+}
+
+// ComputeKey computes a deterministic SHA-256 hash of step, referenced vars
+// (including bare conditional var names), and dependency cache keys.
+func ComputeKey(step domain.Step, vars map[string]string, deps map[string]string) string {
+	h := sha256.New()
+	write := func(v ...string) {
+		for _, s := range v {
+			h.Write([]byte(s))
+			h.Write([]byte{0})
+		}
+	}
+	// encoding/json marshals struct fields in declaration order and map keys sorted.
+	opsJSON, _ := json.Marshal(step.Ops)
+	write("name", step.Name, string(opsJSON))
+
+	varNames := map[string]bool{}
+	for _, name := range interpolation.ReferencedVars(string(opsJSON)) {
+		varNames[name] = true
+	}
+	collectConditionVars(step.Ops, varNames)
+	sortedNames := make([]string, 0, len(varNames))
+	for name := range varNames {
+		sortedNames = append(sortedNames, name)
+	}
+	sort.Strings(sortedNames)
+	for _, name := range sortedNames {
+		if v, ok := vars[name]; ok {
+			write("var", name, v)
+		}
+	}
+
+	depKeys := make([]string, 0, len(deps))
+	for name, key := range deps {
+		depKeys = append(depKeys, name+"="+key)
+	}
+	sort.Strings(depKeys)
+	for _, dk := range depKeys {
+		write("dep", dk)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func collectConditionVars(ops []domain.Operation, out map[string]bool) {
+	for _, op := range ops {
+		if op.Packages != nil {
+			for _, c := range op.Packages.Conditional {
+				if c.When.Var != "" {
+					out[c.When.Var] = true
+				}
+			}
+		}
+		if op.SourceInstall != nil {
+			collectConditionVars(op.SourceInstall.Before, out)
+			collectConditionVars(op.SourceInstall.After, out)
+		}
+	}
+}
+
+func evalCondition(c domain.VersionCondition, value string) bool {
+	switch {
+	case c.Gte != "":
+		return version.Compare(value, c.Gte) >= 0
+	case c.Lte != "":
+		return version.Compare(value, c.Lte) <= 0
+	case c.Gt != "":
+		return version.Compare(value, c.Gt) > 0
+	case c.Lt != "":
+		return version.Compare(value, c.Lt) < 0
+	case c.Eq != "":
+		return version.Compare(value, c.Eq) == 0
+	}
+	return false
+}
+
+func allPathsExist(paths []string) bool {
+	for _, p := range paths {
+		if !pathExists(p) {
+			return false
+		}
+	}
+	return true
+}
+
+func pathExists(path string) bool { _, err := os.Stat(path); return err == nil }
+func dirNonEmpty(path string) bool {
+	entries, err := os.ReadDir(path)
+	return err == nil && len(entries) > 0
 }

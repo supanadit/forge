@@ -1,0 +1,328 @@
+// Package operation executes ordered lists of build operations with uniform
+// variable and prior-step interpolation.
+package operation
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/supanadit/forge/domain"
+	"github.com/supanadit/forge/pkg/interpolation"
+)
+
+// Runtime executes OS-level operations (shell, user, fs, generate, verify).
+//
+//go:generate mockery --name Runtime
+type Runtime interface {
+	RunRaw(ctx context.Context, req domain.ExecRequest) error
+	RunUser(ctx context.Context, user *domain.UserOp, verbose bool) error
+	RunFS(ctx context.Context, req domain.ExecRequest) error
+	RunGenerate(ctx context.Context, req domain.ExecRequest) error
+	Verify(checks []domain.VerifyCheck) error
+	CopyFile(src, dst string, mode os.FileMode) error
+}
+
+// PackageInstaller installs packages via the detected OS package manager.
+//
+//go:generate mockery --name PackageInstaller
+type PackageInstaller interface {
+	Install(ctx context.Context, op *domain.PackagesOp, sctx domain.StepContext) error
+}
+
+// SourceFetcher acquires source trees or archives.
+type SourceFetcher interface {
+	FetchArchive(ctx context.Context, spec domain.ArchiveFetch) (string, error)
+	FetchGit(ctx context.Context, spec domain.GitFetch, verbose bool) (string, error)
+}
+
+// SourceCompiler compiles and installs source trees.
+type SourceCompiler interface {
+	Build(ctx context.Context, req domain.CompileRequest) (domain.CompileResult, error)
+	Install(ctx context.Context, req domain.InstallRequest) error
+}
+
+// RunResult returns the source dir and prefix of the first source_install run.
+type RunResult struct {
+	SourceDir string
+	Prefix    string
+}
+
+// RunRequest configures a call to Service.Run.
+type RunRequest struct {
+	Ops     []domain.Operation
+	Dir     string
+	Env     []string
+	Context domain.StepContext
+}
+
+// Service orchestrates execution of declarative operations.
+type Service struct {
+	runtime  Runtime
+	packages PackageInstaller
+	fetcher  SourceFetcher
+	compiler SourceCompiler
+}
+
+// NewService creates an operation service.
+func NewService(rt Runtime, pk PackageInstaller, ft SourceFetcher, cp SourceCompiler) *Service {
+	return &Service{
+		runtime:  rt,
+		packages: pk,
+		fetcher:  ft,
+		compiler: cp,
+	}
+}
+
+// RunStep executes a step's top-level operations and returns the source dir
+// and prefix of the first source_install run.
+func (s *Service) RunStep(ctx context.Context, ops []domain.Operation, sctx domain.StepContext) (string, string, error) {
+	res, err := s.Run(ctx, RunRequest{Ops: ops, Context: sctx})
+	return res.SourceDir, res.Prefix, err
+}
+
+// Run executes ops sequentially with uniform placeholder interpolation.
+func (s *Service) Run(ctx context.Context, req RunRequest) (RunResult, error) {
+	lookup := makeLookup(req.Context)
+	var out RunResult
+
+	for _, op := range req.Ops {
+		switch {
+		case op.Raw != "":
+			rawOp := domain.Operation{Raw: interpolation.Replace(op.Raw, lookup)}
+			if err := s.runtime.RunRaw(ctx, domain.ExecRequest{Op: rawOp, Dir: req.Dir, Env: req.Env, Verbose: req.Context.Verbose}); err != nil {
+				return out, err
+			}
+		case op.User != nil:
+			u := interpolateUser(op.User, lookup)
+			if err := s.runtime.RunUser(ctx, u, req.Context.Verbose); err != nil {
+				return out, err
+			}
+		case hasFSOps(op):
+			fsOp := interpolateFS(op, lookup)
+			if err := s.runtime.RunFS(ctx, domain.ExecRequest{Op: fsOp, Dir: req.Dir, Env: req.Env, Verbose: req.Context.Verbose}); err != nil {
+				return out, err
+			}
+		case op.Packages != nil:
+			if err := s.packages.Install(ctx, op.Packages, req.Context); err != nil {
+				return out, err
+			}
+		case op.SourceInstall != nil:
+			res, err := s.runSourceInstall(ctx, op.SourceInstall, req.Context, lookup)
+			if err != nil {
+				return out, err
+			}
+			if out.SourceDir == "" {
+				out = res
+			}
+		case op.BinaryInstall != nil:
+			if err := s.runBinaryInstall(ctx, op.BinaryInstall, lookup); err != nil {
+				return out, err
+			}
+		case len(op.Verify) > 0:
+			if err := s.runtime.Verify(interpolateVerify(op.Verify, lookup)); err != nil {
+				return out, err
+			}
+		case op.Generate != nil:
+			genOp := domain.Operation{Generate: interpolateGenerate(op.Generate, lookup)}
+			if err := s.runtime.RunGenerate(ctx, domain.ExecRequest{Op: genOp, Dir: req.Dir, Env: req.Env, Verbose: req.Context.Verbose}); err != nil {
+				return out, err
+			}
+		}
+	}
+	return out, nil
+}
+
+func (s *Service) runSourceInstall(ctx context.Context, src *domain.SourceInstall, sctx domain.StepContext, lookup interpolation.Lookup) (RunResult, error) {
+	url := interpolation.Replace(src.URL, lookup)
+	var sourceDir string
+	var err error
+	switch src.Type {
+	case "archive":
+		sourceDir, err = s.fetcher.FetchArchive(ctx, domain.ArchiveFetch{
+			URL:          url,
+			Checksum:     interpolation.Replace(src.Checksum, lookup),
+			ChecksumType: src.ChecksumType,
+		})
+	case "git":
+		sourceDir, err = s.fetcher.FetchGit(ctx, domain.GitFetch{
+			URL: url,
+			Ref: interpolation.Replace(src.Ref, lookup),
+		}, sctx.Verbose)
+	default:
+		return RunResult{}, fmt.Errorf("install step: %w: %q", domain.ErrUnknownStepKind, src.Type)
+	}
+	if err != nil {
+		return RunResult{}, err
+	}
+
+	prefix := interpolation.Replace(src.Prefix, lookup)
+	res := RunResult{SourceDir: sourceDir, Prefix: prefix}
+	env := buildStepEnv(src.Env, sctx.Vars, lookup)
+
+	if len(src.Before) > 0 {
+		if _, err := s.Run(ctx, RunRequest{Ops: src.Before, Dir: sourceDir, Env: env, Context: sctx}); err != nil {
+			return res, err
+		}
+	}
+
+	buildSpec := domain.BuildSpec{
+		Strategy:      domain.BuildStrategy(src.Strategy),
+		Prefix:        prefix,
+		Flags:         interpolation.ReplaceAll(src.Flags, lookup),
+		Jobs:          src.Jobs,
+		InstallTarget: interpolation.Replace(src.InstallTarget, lookup),
+		Verbose:       sctx.Verbose,
+	}
+	compRes, err := s.compiler.Build(ctx, domain.CompileRequest{
+		Spec:      buildSpec,
+		SourceDir: sourceDir,
+		Env:       env,
+	})
+	if err != nil {
+		return res, err
+	}
+	buildSpec.Strategy = compRes.Strategy
+
+	if err := s.compiler.Install(ctx, domain.InstallRequest{
+		BuildDir: compRes.BuildDir,
+		Spec:     buildSpec,
+		Env:      env,
+		Verbose:  sctx.Verbose,
+	}); err != nil {
+		return res, err
+	}
+
+	if len(src.After) > 0 {
+		if _, err := s.Run(ctx, RunRequest{Ops: src.After, Dir: sourceDir, Env: env, Context: sctx}); err != nil {
+			return res, err
+		}
+	}
+
+	if len(src.Verify) > 0 {
+		if err := s.runtime.Verify(interpolateVerify(src.Verify, lookup)); err != nil {
+			return res, err
+		}
+	}
+	return res, nil
+}
+
+func (s *Service) runBinaryInstall(ctx context.Context, bin *domain.BinaryInstall, lookup interpolation.Lookup) error {
+	if bin.URL == "" {
+		return fmt.Errorf("binary install has no url")
+	}
+	extractDir, err := s.fetcher.FetchArchive(ctx, domain.ArchiveFetch{
+		URL: interpolation.Replace(bin.URL, lookup),
+	})
+	if err != nil {
+		return err
+	}
+	for _, c := range bin.Copy {
+		from := interpolation.Replace(c.From, lookup)
+		dst := interpolation.Replace(c.To, lookup)
+		var mode os.FileMode
+		if c.Mode != "" {
+			parsed, err := strconv.ParseUint(c.Mode, 8, 32)
+			if err != nil {
+				return fmt.Errorf("parse mode %q: %w", c.Mode, err)
+			}
+			mode = os.FileMode(parsed)
+		}
+		if err := s.runtime.CopyFile(filepath.Join(extractDir, from), dst, mode); err != nil {
+			return fmt.Errorf("copy %s -> %s: %w", from, dst, err)
+		}
+	}
+	return nil
+}
+
+func makeLookup(sctx domain.StepContext) interpolation.Lookup {
+	return func(name string) (string, bool) {
+		if v, ok := sctx.Vars[name]; ok {
+			return v, true
+		}
+		return stepField(name, sctx)
+	}
+}
+
+func stepField(name string, sctx domain.StepContext) (string, bool) {
+	const prefix = "step:"
+	if !strings.HasPrefix(name, prefix) {
+		return "", false
+	}
+	stepName, field, ok := strings.Cut(strings.TrimPrefix(name, prefix), ".")
+	if !ok {
+		return "", false
+	}
+	prev, ok := sctx.Previous[stepName]
+	if !ok {
+		return "", false
+	}
+	switch field {
+	case "source":
+		return prev.SourceDir, prev.SourceDir != ""
+	case "prefix":
+		return prev.Prefix, prev.Prefix != ""
+	default:
+		return "", false
+	}
+}
+
+func buildStepEnv(stepEnv, vars map[string]string, lookup interpolation.Lookup) []string {
+	merged := interpolation.MergeVars(interpolation.EnvToVars(os.Environ()), vars)
+	for k, v := range stepEnv {
+		merged[k] = interpolation.Replace(v, lookup)
+	}
+	return interpolation.VarsToEnv(merged)
+}
+
+func hasFSOps(op domain.Operation) bool {
+	return len(op.Mkdir) > 0 || len(op.Chown) > 0 || len(op.Chmod) > 0 || len(op.Copy) > 0 || len(op.Touch) > 0
+}
+
+func interpolateUser(u *domain.UserOp, lookup interpolation.Lookup) *domain.UserOp {
+	return &domain.UserOp{
+		Name:       interpolation.Replace(u.Name, lookup),
+		CreateHome: u.CreateHome,
+		System:     u.System,
+		Shell:      interpolation.Replace(u.Shell, lookup),
+	}
+}
+
+func interpolateFS(op domain.Operation, l interpolation.Lookup) domain.Operation {
+	r := func(s string) string { return interpolation.Replace(s, l) }
+	out := domain.Operation{}
+	for _, m := range op.Mkdir {
+		out.Mkdir = append(out.Mkdir, domain.MkdirOp{Path: r(m.Path), Mode: r(m.Mode), Owner: r(m.Owner)})
+	}
+	for _, c := range op.Chown {
+		out.Chown = append(out.Chown, domain.ChownOp{Path: r(c.Path), Owner: r(c.Owner), Group: r(c.Group), Recursive: c.Recursive})
+	}
+	for _, c := range op.Chmod {
+		out.Chmod = append(out.Chmod, domain.ChmodOp{Path: r(c.Path), Mode: r(c.Mode)})
+	}
+	for _, c := range op.Copy {
+		out.Copy = append(out.Copy, domain.CopyOp{From: r(c.From), To: r(c.To), Mode: r(c.Mode)})
+	}
+	if len(op.Touch) > 0 {
+		out.Touch = interpolation.ReplaceAll(op.Touch, l)
+	}
+	return out
+}
+
+func interpolateVerify(checks []domain.VerifyCheck, l interpolation.Lookup) []domain.VerifyCheck {
+	out := make([]domain.VerifyCheck, len(checks))
+	for i, c := range checks {
+		out[i] = domain.VerifyCheck{File: interpolation.Replace(c.File, l)}
+	}
+	return out
+}
+
+func interpolateGenerate(g *domain.GenerateOp, l interpolation.Lookup) *domain.GenerateOp {
+	return &domain.GenerateOp{
+		Tool: interpolation.Replace(g.Tool, l), Input: interpolation.Replace(g.Input, l),
+		Out: interpolation.Replace(g.Out, l), Flags: interpolation.ReplaceAll(g.Flags, l),
+	}
+}

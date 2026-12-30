@@ -16,25 +16,40 @@ const (
 	BuildStrategyMake BuildStrategy = "make"
 	// BuildStrategyDetect auto-detects the strategy from the source tree.
 	BuildStrategyDetect BuildStrategy = "detect"
+	// BuildStrategyNone skips the build and install phases; the component's
+	// before/after ops do the work (e.g. Ruby gems, pip installs).
+	BuildStrategyNone BuildStrategy = "none"
 )
 
 // BuildSpec describes how to compile a source tree.
 type BuildSpec struct {
-	// Strategy is the build method; detect auto-selects.
-	Strategy BuildStrategy
-	// Prefix is the install prefix (e.g. /usr/local/pgsql).
-	Prefix string
-	// Flags are extra configure/cmake flags.
-	Flags []string
-	// Env are extra environment variables for the build commands.
-	Env map[string]string
-	// MakeFlags are extra make flags (e.g. ["-j8"]).
-	MakeFlags []string
-	// Jobs controls make parallelism (0 = auto).
-	Jobs int
-	// InstallTarget overrides the make target run on install (e.g. "altinstall"
-	// for CPython). Empty runs "make install".
+	Strategy      BuildStrategy
+	Prefix        string
+	Flags         []string
+	Env           map[string]string
+	MakeFlags     []string
+	Jobs          int
 	InstallTarget string
-	// Verbose streams build command output to the terminal when true.
-	Verbose bool
+	Verbose       bool
+}
+
+// CompileRequest carries all inputs needed to compile a source tree.
+type CompileRequest struct {
+	Spec      BuildSpec
+	SourceDir string
+	Env       []string
+}
+
+// CompileResult returns the build directory and resolved strategy from a build.
+type CompileResult struct {
+	BuildDir string
+	Strategy BuildStrategy
+}
+
+// InstallRequest carries all inputs needed to install a built source tree.
+type InstallRequest struct {
+	BuildDir string
+	Spec     BuildSpec
+	Env      []string
+	Verbose  bool
 }

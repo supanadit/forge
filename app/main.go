@@ -1,6 +1,5 @@
-// Package main is forge's composition root. It is the only place that knows
-// which concrete drivers implement the module interfaces, and wires them via
-// fx into the use cases and the CLI delivery layer.
+// Package main is forge's composition root. It wires concrete drivers into
+// use-case modules and the terminal delivery layer via fx.
 package main
 
 import (
@@ -14,18 +13,21 @@ import (
 	"go.uber.org/fx"
 
 	"github.com/supanadit/forge/build"
-	"github.com/supanadit/forge/builder"
 	"github.com/supanadit/forge/cache"
+	"github.com/supanadit/forge/compile"
 	"github.com/supanadit/forge/fetch"
 	"github.com/supanadit/forge/internal/cli"
+	"github.com/supanadit/forge/internal/cli/args"
 	"github.com/supanadit/forge/internal/repository/disk"
-	"github.com/supanadit/forge/internal/repository/disk/pkgmgr"
+	"github.com/supanadit/forge/internal/repository/posix"
 	"github.com/supanadit/forge/manifest"
-	"github.com/supanadit/forge/scheduler"
+	"github.com/supanadit/forge/operation"
+	"github.com/supanadit/forge/packages"
+	"github.com/supanadit/forge/pkg/packaging"
+	"github.com/supanadit/forge/step"
 	"github.com/supanadit/forge/validate"
 )
 
-// defaultCacheDir returns the standard build cache location.
 func defaultCacheDir() (string, error) {
 	if d := os.Getenv("FORGE_CACHE_DIR"); d != "" {
 		return d, nil
@@ -41,13 +43,10 @@ func defaultCacheDir() (string, error) {
 }
 
 func main() {
-	// Signal-aware context: cancels on SIGINT/SIGTERM so a running build's
-	// subprocesses are terminated. Attached to the root cobra command so
-	// cmd.Context() flows into every handler and service call.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	rootCmd := cli.NewRootCmd()
+	rootCmd := args.NewRootCmd()
 	rootCmd.SetContext(ctx)
 
 	cacheDir, err := defaultCacheDir()
@@ -56,53 +55,55 @@ func main() {
 		os.Exit(1)
 	}
 
-	options := []fx.Option{
+	app := fx.New(
 		fx.NopLogger,
 		fx.Supply(rootCmd),
 		fx.Provide(
 			fx.Annotate(disk.NewManifestRepository, fx.As(new(manifest.ManifestRepository))),
 			fx.Annotate(disk.NewFetchRepository, fx.As(new(fetch.FetchRepository))),
-			fx.Annotate(disk.NewBuildRepository, fx.As(new(builder.BuildRepository))),
+			fx.Annotate(disk.NewCompileRepository, fx.As(new(compile.CompileRepository))),
+			fx.Annotate(posix.NewOperationRunner, fx.As(new(operation.Runtime))),
+			fx.Annotate(packaging.NewChecker, fx.As(new(cache.PackageChecker))),
+			fx.Annotate(func() (cache.CacheStore, error) { return disk.NewCacheStore(cacheDir) }),
 
-			// Build cache service + cached executor wrapping the disk executor.
-			pkgmgr.NewChecker,
-			func(checker *pkgmgr.Checker) *cache.Service {
-				svc, err := cache.NewWithChecker(cacheDir, checker)
-				if err != nil {
-					panic(err)
-				}
-				return svc
-			},
-			fx.Annotate(func(inner *disk.Executor, svc *cache.Service) build.StepExecutor {
-				return cache.NewCachedExecutor(inner, svc)
-			}, fx.As(new(build.StepExecutor))),
-			disk.NewExecutor,
-
-			// Use cases (driver-agnostic).
 			manifest.NewService,
 			fetch.NewService,
-			builder.NewService,
-			scheduler.NewService,
+			compile.NewService,
+			packages.NewService,
+
+			fx.Annotate(func(s *packages.Service) operation.PackageInstaller { return s }),
+			fx.Annotate(func(s *fetch.Service) operation.SourceFetcher { return s }),
+			fx.Annotate(func(s *compile.Service) operation.SourceCompiler { return s }),
+			operation.NewService,
+
+			fx.Annotate(func(s *operation.Service) step.Operations { return s }),
+			fx.Annotate(func(s *packages.Service) step.Cleaner { return s }),
+			fx.Annotate(func(s *fetch.Service) step.FetchCleaner { return s }),
+			step.NewService,
+
+			cache.NewService,
+			fx.Annotate(func(inner *step.Service, svc *cache.Service) build.StepExecutor {
+				return cache.NewCachedExecutor(inner, svc)
+			}),
+			fx.Annotate(func(s *manifest.Service) build.ManifestSource { return s }),
+			fx.Annotate(func(s *manifest.Service) validate.ManifestReader { return s }),
 			fx.Annotate(build.NewService, fx.As(new(cli.BuildService))),
 			fx.Annotate(validate.NewService, fx.As(new(cli.ValidateService))),
-			fx.Annotate(func(svc *cache.Service) cli.CacheCleaner { return svc }, fx.As(new(cli.CacheCleaner))),
+			fx.Annotate(func(svc *cache.Service) cli.CacheCleaner { return svc }),
 		),
 		fx.Invoke(
-			cli.RegisterRootCmd,
+			args.RegisterRootCmd,
+			args.RegisterInitCmd,
 			cli.NewBuildHandler,
 			cli.NewValidateHandler,
-			cli.NewInitHandler,
 			cli.NewCacheHandler,
 		),
-	}
-
-	app := fx.New(options...)
+	)
 
 	if err := app.Start(ctx); err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+		os.Exit(args.ExitCode(err))
 	}
-
 	if err := app.Stop(context.Background()); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

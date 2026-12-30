@@ -2,6 +2,8 @@ package cache
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -10,106 +12,117 @@ import (
 	"github.com/supanadit/forge/domain"
 )
 
-func TestService_SaveLookup(t *testing.T) {
-	svc, err := New(t.TempDir())
-	require.NoError(t, err)
-	cf := CacheFile{SourceDir: "/src", Prefix: "/usr/local/pgsql", Deps: map[string]string{"d": "k"}}
-	require.NoError(t, svc.Save("pg", "install-pg", "key1", cf))
-
-	got, ok := svc.Lookup("pg", "install-pg", "key1")
-	require.True(t, ok)
-	assert.Equal(t, "install-pg", got.Name)
-	assert.Equal(t, "/usr/local/pgsql", got.Prefix)
-
-	// Wrong key → miss.
-	_, ok = svc.Lookup("pg", "install-pg", "otherkey")
-	assert.False(t, ok)
-
-	// Wrong project → miss.
-	_, ok = svc.Lookup("other", "install-pg", "key1")
-	assert.False(t, ok)
+type memStore struct {
+	entries  map[string]domain.CacheEntry
+	restored int
+	savedArt int
 }
 
-func TestService_Prune(t *testing.T) {
-	dir := t.TempDir()
-	svc, err := New(dir)
-	require.NoError(t, err)
-	require.NoError(t, svc.Save("proj", "keep", "k1", CacheFile{}))
-	require.NoError(t, svc.Save("proj", "remove", "k2", CacheFile{}))
+func newMemStore() *memStore { return &memStore{entries: map[string]domain.CacheEntry{}} }
 
-	require.NoError(t, svc.Prune("proj", map[string]bool{"keep": true}))
-
-	_, ok := svc.Lookup("proj", "keep", "k1")
-	assert.True(t, ok, "keep should survive")
-	_, ok = svc.Lookup("proj", "remove", "k2")
-	assert.False(t, ok, "remove should be pruned")
+func (m *memStore) k(ref domain.CacheRef) string {
+	return ref.Dir + "|" + ref.Project + "|" + ref.Name + "|" + ref.Key
 }
 
-func TestService_List(t *testing.T) {
-	svc, err := New(t.TempDir())
-	require.NoError(t, err)
-	require.NoError(t, svc.Save("proj", "a", "k1", CacheFile{}))
-	require.NoError(t, svc.Save("proj", "b", "k2", CacheFile{}))
-	entries, err := svc.List("proj")
-	require.NoError(t, err)
-	assert.Len(t, entries, 2)
+func (m *memStore) Lookup(ref domain.CacheRef) (domain.CacheEntry, bool) {
+	e, ok := m.entries[m.k(ref)]
+	return e, ok
 }
 
-func TestCacheable(t *testing.T) {
-	assert.False(t, Cacheable(domain.Step{}))
-	assert.True(t, Cacheable(domain.Step{Ops: []domain.Operation{{Raw: "echo"}}}))
-	assert.True(t, Cacheable(domain.Step{Ops: []domain.Operation{{Packages: &domain.PackagesOp{Runtime: []string{"curl"}}}}}))
-	assert.True(t, Cacheable(domain.Step{Ops: []domain.Operation{{SourceInstall: &domain.SourceInstall{Verify: []domain.VerifyCheck{{File: "/x"}}}}}}))
-	assert.True(t, Cacheable(domain.Step{Ops: []domain.Operation{{Verify: []domain.VerifyCheck{{File: "/x"}}}}}))
+func (m *memStore) Save(ref domain.CacheRef, e domain.CacheEntry) error {
+	m.entries[m.k(ref)] = e
+	return nil
 }
 
-// fakeInner is a StepExecutor that records how many times it was called.
-type fakeInner struct {
-	calls int
+func (m *memStore) Prune(string, string, map[string]bool) error { return nil }
+func (m *memStore) List(string, string) ([]string, error)       { return nil, nil }
+func (m *memStore) SaveArtifact(context.Context, domain.CacheRef, []string) error {
+	m.savedArt++
+	return nil
+}
+func (m *memStore) RestoreArtifact(context.Context, domain.CacheRef) error {
+	m.restored++
+	return nil
 }
 
-func (f *fakeInner) Execute(_ context.Context, step domain.Step, _ domain.StepContext) (domain.StepResult, error) {
+type fakeRunner struct {
+	calls   int
+	outputs []string
+}
+
+func (f *fakeRunner) Execute(_ context.Context, step domain.Step, _ domain.StepContext) (domain.StepResult, error) {
 	f.calls++
-	return domain.StepResult{Name: step.Name, Status: domain.StepStatusSuccess}, nil
+	return domain.StepResult{Name: step.Name, Status: domain.StepStatusSuccess, Outputs: f.outputs}, nil
 }
+
+func (f *fakeRunner) Cleanup(context.Context, domain.CleanupOptions) error { return nil }
 
 func TestCachedExecutor_HitSkipsInner(t *testing.T) {
-	dir := t.TempDir()
-	svc, err := New(dir)
-	require.NoError(t, err)
-	inner := &fakeInner{}
-	ce := NewCachedExecutor(inner, svc)
+	target := filepath.Join(t.TempDir(), "out.bin")
+	require.NoError(t, os.WriteFile(target, []byte("ok"), 0o644))
 
-	step := domain.Step{
-		Name: "link",
-		Ops:  []domain.Operation{{Raw: "ln -s x y"}},
-	}
-	sctx := domain.StepContext{Vars: map[string]string{}, Previous: map[string]domain.StepResult{}, Project: "proj"}
+	store := newMemStore()
+	inner := &fakeRunner{outputs: []string{target}}
+	ce := NewCachedExecutor(inner, NewService(store, nil))
 
-	// First run: no cache file, executes inner. fakeInner records no outputs,
-	// so the saved entry cannot be verified later.
+	step := domain.Step{Name: "mk", Ops: []domain.Operation{{Raw: "touch " + target}}}
+	sctx := domain.StepContext{Project: "proj"}
+
 	res1, err := ce.Execute(context.Background(), step, sctx)
 	require.NoError(t, err)
 	assert.Equal(t, domain.StepStatusSuccess, res1.Status)
 	assert.Equal(t, 1, inner.calls)
 
-	// Second run: cache hit but verification fails (no recorded outputs and
-	// nothing on disk) → executes again.
 	res2, err := ce.Execute(context.Background(), step, sctx)
 	require.NoError(t, err)
-	assert.Equal(t, domain.StepStatusSuccess, res2.Status)
-	assert.Equal(t, 2, inner.calls)
+	assert.Equal(t, domain.StepStatusCached, res2.Status)
+	assert.Equal(t, 1, inner.calls, "cache hit must skip re-execution")
 }
 
-func TestCachedExecutor_NoCache(t *testing.T) {
+func TestComputeKey_IncludesConditionVarsAndUserFlags(t *testing.T) {
+	step := domain.Step{
+		Name: "deps",
+		Ops: []domain.Operation{{Packages: &domain.PackagesOp{
+			Build: []string{"bison"},
+			Conditional: []domain.ConditionalApt{{
+				Category: "build",
+				When:     domain.VersionCondition{Var: "PG_VER", Gte: "17"},
+				Packages: []string{"bison"},
+			}},
+		}}},
+	}
+	k1 := ComputeKey(step, map[string]string{"PG_VER": "16"}, nil)
+	k2 := ComputeKey(step, map[string]string{"PG_VER": "17"}, nil)
+	require.NotEqual(t, k1, k2, "changing bare conditional var must invalidate cache key")
+
+	u1 := domain.Step{Name: "u", Ops: []domain.Operation{{User: &domain.UserOp{Name: "app", Shell: "/bin/sh"}}}}
+	u2 := domain.Step{Name: "u", Ops: []domain.Operation{{User: &domain.UserOp{Name: "app", Shell: "/bin/bash"}}}}
+	require.NotEqual(t, ComputeKey(u1, nil, nil), ComputeKey(u2, nil, nil), "changing user shell must invalidate cache key")
+}
+
+type fakeChecker struct{ installed map[string]bool }
+
+func (f *fakeChecker) Installed(pkg string) bool { return f.installed[pkg] }
+
+func TestVerify_PackagesChecksRuntimeOnlyAndAllOps(t *testing.T) {
+	checker := &fakeChecker{installed: map[string]bool{"curl": true}}
+	step := domain.Step{
+		Ops: []domain.Operation{{Packages: &domain.PackagesOp{
+			Build:   []string{"build-essential"}, // removed after build
+			Runtime: []string{"curl"},
+		}}},
+	}
+	assert.False(t, Verify(step, domain.CacheEntry{}, domain.StepContext{}, nil))
+	assert.True(t, Verify(step, domain.CacheEntry{}, domain.StepContext{}, checker), "removed build packages must not cause perpetual miss")
+
 	dir := t.TempDir()
-	svc, err := New(dir)
-	require.NoError(t, err)
-	inner := &fakeInner{}
-	ce := NewCachedExecutor(inner, svc)
-	step := domain.Step{Name: "x", Ops: []domain.Operation{{Raw: "echo hi"}}}
-	sctx := domain.StepContext{NoCache: true, Project: "proj"}
-	_, err = ce.Execute(context.Background(), step, sctx)
-	require.NoError(t, err)
-	assert.Equal(t, 1, inner.calls)
+	existing := filepath.Join(dir, "a")
+	require.NoError(t, os.WriteFile(existing, []byte("x"), 0o644))
+	multi := domain.Step{
+		Ops: []domain.Operation{
+			{BinaryInstall: &domain.BinaryInstall{Copy: []domain.CopySpec{{To: existing}}}},
+			{BinaryInstall: &domain.BinaryInstall{Copy: []domain.CopySpec{{To: filepath.Join(dir, "missing")}}}},
+		},
+	}
+	assert.False(t, Verify(multi, domain.CacheEntry{}, domain.StepContext{}, nil), "all install ops must verify")
 }

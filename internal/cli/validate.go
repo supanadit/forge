@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"fmt"
-	"os"
 
 	"github.com/spf13/cobra"
 
@@ -40,20 +39,18 @@ func (h *ValidateHandler) validateCmd() *cobra.Command {
 func (h *ValidateHandler) run(cmd *cobra.Command, args []string) error {
 	res, err := h.svc.Validate(cmd.Context(), args[0])
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "❌ %s\n", err)
+		fmt.Fprintf(cmd.ErrOrStderr(), "❌ %s\n", err)
 		return err
 	}
-
 	if len(res.Errors) > 0 {
 		for _, e := range res.Errors {
-			fmt.Fprintf(os.Stderr, "  ✗ %s\n", e)
+			fmt.Fprintf(cmd.ErrOrStderr(), "  ✗ %s\n", e)
 		}
 		return fmt.Errorf("%w: manifest has %d validation error(s)", domain.ErrInvalidManifest, len(res.Errors))
 	}
-
-	fmt.Printf("✅ Manifest valid: %d steps, %d includes\n", res.StepCount, res.IncludeCount)
+	fmt.Fprintf(cmd.OutOrStdout(), "✅ Manifest valid: %d steps, %d includes\n", res.StepCount, res.IncludeCount)
 	for _, w := range res.Warnings {
-		fmt.Printf("  ⚠ %s\n", w)
+		fmt.Fprintf(cmd.OutOrStdout(), "  ⚠ %s\n", w)
 	}
 	return nil
 }
