@@ -10,6 +10,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -19,6 +20,20 @@ import (
 	"github.com/supanadit/forge/pkg/packaging"
 	"github.com/supanadit/forge/pkg/version"
 )
+
+// ToolVersion is the forge version stamped into SBOM metadata. Release builds
+// override it via -ldflags "-X github.com/supanadit/forge/sbom.ToolVersion=...".
+var ToolVersion = "dev"
+
+func resolveToolVersion() string {
+	if ToolVersion != "" && ToolVersion != "dev" {
+		return ToolVersion
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return "dev"
+}
 
 // SBOMManifestReader loads a resolved manifest from a path.
 //
@@ -75,7 +90,7 @@ func (s *Service) GenerateFromManifest(_ context.Context, in domain.SBOMInput) (
 	doc := domain.SBOMDocument{
 		Project:     m.Project,
 		GeneratedAt: time.Now().UTC(),
-		ToolVersion: "1.0",
+		ToolVersion: resolveToolVersion(),
 	}
 	col.doc = &doc
 
@@ -341,6 +356,8 @@ func matchLicenseText(text string) string {
 		return "PostgreSQL"
 	case strings.Contains(low, "permission is hereby granted, free of charge"):
 		return "MIT"
+	case (strings.Contains(low, "permission to use, copy, modify, and/or distribute this software") || strings.Contains(low, "permission to use, copy, modify, and distribute this software")) && strings.Contains(low, "without fee"):
+		return "ISC"
 	case strings.Contains(low, "gnu general public license") && strings.Contains(low, "version 3"):
 		return "GPL-3.0-or-later"
 	case strings.Contains(low, "gnu general public license") && strings.Contains(low, "version 2"):

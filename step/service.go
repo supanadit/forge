@@ -77,13 +77,13 @@ func (s *Service) Cleanup(ctx context.Context, opts domain.CleanupOptions) error
 			return err
 		}
 	}
+	if opts.Slim {
+		slimPrefixes(ctx, opts.Prefixes)
+	}
 	if s.pkgCleaner != nil {
 		if err := s.pkgCleaner.Cleanup(ctx, opts.Verbose); err != nil {
 			return err
 		}
-	}
-	if opts.Slim {
-		slimPrefixes(ctx, opts.Prefixes)
 	}
 	return nil
 }

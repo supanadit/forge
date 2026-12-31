@@ -86,3 +86,22 @@ func TestGenerate_PackagesSourceAndBinaryWithAutoLicense(t *testing.T) {
 	assert.Equal(t, []string{"Apache-2.0"}, byName["pgmetrics"].Licenses)
 	assert.Contains(t, byName["pgmetrics"].PURL, "pkg:github/rapidloop/pgmetrics@1.16.0")
 }
+
+func TestMatchLicenseText_ISCAndToolVersion(t *testing.T) {
+	assert.Equal(t, "ISC", matchLicenseText("Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted"))
+	assert.Equal(t, "ISC", matchLicenseText("Permission to use, copy, modify, and distribute this software for any purpose with or without fee is hereby granted"))
+
+	orig := ToolVersion
+	ToolVersion = "1.1.1"
+	t.Cleanup(func() { ToolVersion = orig })
+
+	m := domain.Manifest{Project: domain.Project{Name: "demo"}}
+	svc := NewService(stubReader{m: m}, &recordingWriter{})
+	doc, err := svc.GenerateFromManifest(context.Background(), domain.SBOMInput{
+		Manifest: m,
+		Vars:     map[string]string{},
+		Options:  domain.SBOMOptions{},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "1.1.1", doc.ToolVersion)
+}

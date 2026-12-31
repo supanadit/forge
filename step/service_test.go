@@ -71,3 +71,32 @@ func TestService_CleanupSlimPrunesDocsAndStaticLibs(t *testing.T) {
 	_, err = os.Stat(keep)
 	assert.NoError(t, err)
 }
+
+func TestService_CleanupSlimRunsBeforePackageCleanup(t *testing.T) {
+	prefix := t.TempDir()
+	binDir := filepath.Join(prefix, "bin")
+	require.NoError(t, os.MkdirAll(binDir, 0o755))
+	elfFile := filepath.Join(binDir, "app")
+	require.NoError(t, os.WriteFile(elfFile, []byte{0x7f, 'E', 'L', 'F', 0, 0, 0, 0}, 0o755))
+
+	toolDir := t.TempDir()
+	marker := filepath.Join(toolDir, "stripped")
+	stripScript := "#!/bin/sh\ntouch " + marker + "\n"
+	require.NoError(t, os.WriteFile(filepath.Join(toolDir, "strip"), []byte(stripScript), 0o755))
+	t.Setenv("PATH", toolDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	cleaner := new(mocks.Cleaner)
+	stripRanBeforePkgCleanup := false
+	cleaner.On("Cleanup", mock.Anything, false).Run(func(mock.Arguments) {
+		_, err := os.Stat(marker)
+		stripRanBeforePkgCleanup = (err == nil)
+	}).Return(nil).Once()
+
+	svc := NewService(nil, cleaner, &fakeFetchCleaner{})
+	require.NoError(t, svc.Cleanup(context.Background(), domain.CleanupOptions{
+		Slim:     true,
+		Prefixes: []string{prefix},
+	}))
+	assert.True(t, stripRanBeforePkgCleanup, "slimPrefixes must strip binaries before package cleanup removes strip")
+	cleaner.AssertExpectations(t)
+}
