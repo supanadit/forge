@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // Extract extracts .tar.gz, .tgz, .tar, and .zip archives into dest, rejecting
@@ -151,6 +152,11 @@ func extractTar(path, dest string) error {
 
 func untar(r io.Reader, dest string) error {
 	tr := tar.NewReader(r)
+	type dirTime struct {
+		path    string
+		modTime time.Time
+	}
+	var dirTimes []dirTime
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -168,15 +174,26 @@ func untar(r io.Reader, dest string) error {
 			if err := os.MkdirAll(target, 0o755); err != nil {
 				return err
 			}
+			if !hdr.ModTime.IsZero() {
+				dirTimes = append(dirTimes, dirTime{path: target, modTime: hdr.ModTime})
+			}
 		case tar.TypeReg:
 			if err := writeReaderToFile(target, tr, os.FileMode(hdr.Mode)); err != nil {
 				return err
+			}
+			if !hdr.ModTime.IsZero() {
+				_ = os.Chtimes(target, hdr.ModTime, hdr.ModTime)
 			}
 		case tar.TypeSymlink:
 			if err := createSafeSymlink(dest, target, hdr.Linkname); err != nil {
 				return err
 			}
 		}
+	}
+	// Restore directory timestamps in reverse order so creating children does
+	// not clobber parent mtimes (prevents autotools from falsely re-running).
+	for i := len(dirTimes) - 1; i >= 0; i-- {
+		_ = os.Chtimes(dirTimes[i].path, dirTimes[i].modTime, dirTimes[i].modTime)
 	}
 	return nil
 }

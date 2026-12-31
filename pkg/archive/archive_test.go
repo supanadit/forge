@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -54,4 +55,45 @@ func TestPackPaths_SkipsEmptyValidPaths(t *testing.T) {
 	require.NoError(t, PackPaths(context.Background(), out, []string{"", "/", "relative/path"}))
 	_, err := os.Stat(out)
 	assert.True(t, os.IsNotExist(err))
+}
+
+func TestExtract_PreservesTarModTime(t *testing.T) {
+	tarPath := filepath.Join(t.TempDir(), "times.tar.gz")
+	dirTime := time.Date(2024, 5, 1, 12, 0, 0, 0, time.UTC)
+	fileTime := time.Date(2023, 8, 15, 6, 30, 0, 0, time.UTC)
+
+	f, err := os.Create(tarPath)
+	require.NoError(t, err)
+	gz := gzip.NewWriter(f)
+	tw := tar.NewWriter(gz)
+	require.NoError(t, tw.WriteHeader(&tar.Header{
+		Name:     "pkg/",
+		Typeflag: tar.TypeDir,
+		Mode:     0o755,
+		ModTime:  dirTime,
+	}))
+	body := []byte("hello")
+	require.NoError(t, tw.WriteHeader(&tar.Header{
+		Name:     "pkg/configure",
+		Typeflag: tar.TypeReg,
+		Mode:     0o755,
+		Size:     int64(len(body)),
+		ModTime:  fileTime,
+	}))
+	_, err = tw.Write(body)
+	require.NoError(t, err)
+	require.NoError(t, tw.Close())
+	require.NoError(t, gz.Close())
+	require.NoError(t, f.Close())
+
+	dest := t.TempDir()
+	require.NoError(t, Extract(tarPath, dest))
+
+	fi, err := os.Stat(filepath.Join(dest, "pkg", "configure"))
+	require.NoError(t, err)
+	assert.Equal(t, fileTime, fi.ModTime().UTC())
+
+	di, err := os.Stat(filepath.Join(dest, "pkg"))
+	require.NoError(t, err)
+	assert.Equal(t, dirTime, di.ModTime().UTC())
 }
