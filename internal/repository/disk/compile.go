@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 
 	"github.com/supanadit/forge/domain"
 	"github.com/supanadit/forge/pkg/process"
@@ -54,7 +55,7 @@ func (r *CompileRepository) Build(ctx context.Context, req domain.CompileRequest
 
 // Install installs a previously built tree honoring the resolved strategy and env.
 func (r *CompileRepository) Install(ctx context.Context, req domain.InstallRequest) error {
-	if req.Spec.Strategy == domain.BuildStrategyNone {
+	if req.Spec.Strategy == domain.BuildStrategyNone || req.Spec.InstallTarget == "none" {
 		return nil
 	}
 	env := append([]string(nil), req.Env...)
@@ -91,21 +92,25 @@ func (r *CompileRepository) Install(ctx context.Context, req domain.InstallReque
 }
 
 func (r *CompileRepository) buildConfigure(ctx context.Context, req domain.CompileRequest) (string, error) {
-	configure := filepath.Join(req.SourceDir, "configure")
+	scriptName := req.Spec.ConfigureScript
+	if scriptName == "" {
+		scriptName = "configure"
+	}
+	configure := filepath.Join(req.SourceDir, filepath.Clean(scriptName))
 	if _, err := os.Stat(configure); err != nil {
-		return "", fmt.Errorf("configure not found in %s", req.SourceDir)
+		return "", fmt.Errorf("%s not found in %s", scriptName, req.SourceDir)
 	}
 	if err := os.Chmod(configure, 0o755); err != nil {
 		return "", err
 	}
-	args := []string{configure}
+	args := []string{}
 	if req.Spec.Prefix != "" {
 		args = append(args, "--prefix="+req.Spec.Prefix)
 	}
 	args = append(args, req.Spec.Flags...)
 	spec := process.Spec{Dir: req.SourceDir, Env: mergeEnv(req.Env), Verbose: req.Spec.Verbose}
-	if err := runCmd(ctx, exec.Command("bash", args...), spec); err != nil {
-		return "", fmt.Errorf("configure: %w", err)
+	if err := runCmd(ctx, exec.CommandContext(ctx, configure, args...), spec); err != nil {
+		return "", fmt.Errorf("%s: %w", scriptName, err)
 	}
 	if err := r.runMake(ctx, req.Spec, req.SourceDir, req.Env); err != nil {
 		return "", err
@@ -173,15 +178,19 @@ func (r *CompileRepository) buildMake(ctx context.Context, req domain.CompileReq
 }
 
 func (r *CompileRepository) runMake(ctx context.Context, spec domain.BuildSpec, dir string, env []string) error {
-	args := []string{}
-	if spec.Jobs > 0 {
-		args = append(args, fmt.Sprintf("-j%d", spec.Jobs))
+	jobs := spec.Jobs
+	if jobs <= 0 {
+		jobs = runtime.NumCPU()
 	}
+	args := []string{fmt.Sprintf("-j%d", jobs)}
 	args = append(args, spec.MakeFlags...)
+	if spec.BuildTarget != "" {
+		args = append(args, spec.BuildTarget)
+	}
 	if spec.Strategy == domain.BuildStrategyMake {
 		args = append(args, spec.Flags...)
 	}
-	if err := runCmd(ctx, exec.Command("make", args...), process.Spec{Dir: dir, Env: mergeEnv(env), Verbose: spec.Verbose}); err != nil {
+	if err := runCmd(ctx, exec.CommandContext(ctx, "make", args...), process.Spec{Dir: dir, Env: mergeEnv(env), Verbose: spec.Verbose}); err != nil {
 		return fmt.Errorf("make: %w", err)
 	}
 	return nil

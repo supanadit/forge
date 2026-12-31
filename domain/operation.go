@@ -16,7 +16,14 @@ type Operation struct {
 	Chown         []ChownOp
 	Chmod         []ChmodOp
 	Copy          []CopyOp
+	Move          []MoveOp
+	Symlink       []SymlinkOp
+	Write         []WriteOp
+	Remove        []string
+	Prune         *PruneOp
 	Touch         []string
+	Exec          *ExecOp
+	SeedPkg       *SeedPkgOp
 	Packages      *PackagesOp
 	SourceInstall *SourceInstall
 	BinaryInstall *BinaryInstall
@@ -58,11 +65,62 @@ type ChmodOp struct {
 	Mode string
 }
 
-// CopyOp copies a file.
+// CopyOp copies a file or directory tree.
 type CopyOp struct {
+	From          string
+	To            string
+	Mode          string
+	Recursive     bool
+	PreserveLinks bool
+}
+
+// MoveOp renames/moves a file or directory (with cross-device fallback).
+type MoveOp struct {
 	From string
 	To   string
-	Mode string
+}
+
+// SymlinkOp creates a symbolic link.
+type SymlinkOp struct {
+	Target string
+	Link   string
+	Force  bool
+}
+
+// WriteOp writes file contents atomically (or appends when Append is true).
+type WriteOp struct {
+	Path    string
+	Content string
+	Mode    string
+	Owner   string
+	Append  bool
+}
+
+// PruneOp deletes matching subdirectories/files in a single tree walk.
+type PruneOp struct {
+	Root  string
+	Dirs  []string
+	Names []string
+	Keep  []string
+}
+
+// ExecOp executes a program directly via argv without invoking a shell.
+type ExecOp struct {
+	Cmd  string
+	Args []string
+	Dir  string
+	Env  map[string]string
+}
+
+// SeedPkgOp copies runtime libraries and writes receipts from an existing
+// seed distro package database (used for building minimal FROM scratch bases).
+type SeedPkgOp struct {
+	Dest      string
+	ABI       string
+	Origin    string
+	Runtime   []string
+	Receipts  []string
+	KeepGconv []string
 }
 
 // GenerateOp runs a code generator (e.g. protoc-c).

@@ -23,14 +23,16 @@ const (
 
 // BuildSpec describes how to compile a source tree.
 type BuildSpec struct {
-	Strategy      BuildStrategy
-	Prefix        string
-	Flags         []string
-	Env           map[string]string
-	MakeFlags     []string
-	Jobs          int
-	InstallTarget string
-	Verbose       bool
+	Strategy        BuildStrategy
+	ConfigureScript string
+	BuildTarget     string
+	Prefix          string
+	Flags           []string
+	Env             map[string]string
+	MakeFlags       []string
+	Jobs            int
+	InstallTarget   string
+	Verbose         bool
 }
 
 // CompileRequest carries all inputs needed to compile a source tree.

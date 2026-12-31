@@ -14,6 +14,7 @@ import (
 //go:generate mockery --name ValidateService
 type ValidateService interface {
 	Validate(ctx context.Context, manifestPath string) (domain.ValidationResult, error)
+	ValidateNoRaw(ctx context.Context, manifestPath string) (domain.ValidationResult, error)
 }
 
 // ValidateHandler is the terminal handler for `forge validate`.
@@ -28,16 +29,27 @@ func NewValidateHandler(root *cobra.Command, svc ValidateService) {
 }
 
 func (h *ValidateHandler) validateCmd() *cobra.Command {
-	return &cobra.Command{
+	cmd := &cobra.Command{
 		Use:   "validate <manifest.toml>",
 		Short: "Validate a forge manifest without executing",
 		Args:  cobra.ExactArgs(1),
 		RunE:  h.run,
 	}
+	cmd.Flags().Bool("no-raw", false, "Reject any raw shell operation in the manifest")
+	return cmd
 }
 
 func (h *ValidateHandler) run(cmd *cobra.Command, args []string) error {
-	res, err := h.svc.Validate(cmd.Context(), args[0])
+	noRaw, _ := cmd.Flags().GetBool("no-raw")
+	var (
+		res domain.ValidationResult
+		err error
+	)
+	if noRaw {
+		res, err = h.svc.ValidateNoRaw(cmd.Context(), args[0])
+	} else {
+		res, err = h.svc.Validate(cmd.Context(), args[0])
+	}
 	if err != nil {
 		fmt.Fprintf(cmd.ErrOrStderr(), "❌ %s\n", err)
 		return err

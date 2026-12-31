@@ -14,11 +14,13 @@ import (
 	"github.com/supanadit/forge/pkg/interpolation"
 )
 
-// Runtime executes OS-level operations (shell, user, fs, generate, verify).
+// Runtime executes OS-level operations (shell, user, fs, exec, seed, generate, verify).
 //
 //go:generate mockery --name Runtime
 type Runtime interface {
 	RunRaw(ctx context.Context, req domain.ExecRequest) error
+	RunExec(ctx context.Context, req domain.ExecRequest) error
+	RunSeedPkg(ctx context.Context, sp *domain.SeedPkgOp, verbose bool) error
 	RunUser(ctx context.Context, user *domain.UserOp, verbose bool) error
 	RunFS(ctx context.Context, req domain.ExecRequest) error
 	RunGenerate(ctx context.Context, req domain.ExecRequest) error
@@ -98,6 +100,15 @@ func (s *Service) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 		case op.Raw != "":
 			rawOp := domain.Operation{Raw: interpolation.Replace(op.Raw, lookup)}
 			if err := s.runtime.RunRaw(ctx, domain.ExecRequest{Op: rawOp, Dir: req.Dir, Env: env, Verbose: req.Context.Verbose}); err != nil {
+				return out, err
+			}
+		case op.Exec != nil:
+			execOp := domain.Operation{Exec: interpolateExec(op.Exec, lookup)}
+			if err := s.runtime.RunExec(ctx, domain.ExecRequest{Op: execOp, Dir: req.Dir, Env: env, Verbose: req.Context.Verbose}); err != nil {
+				return out, err
+			}
+		case op.SeedPkg != nil:
+			if err := s.runtime.RunSeedPkg(ctx, interpolateSeedPkg(op.SeedPkg, lookup), req.Context.Verbose); err != nil {
 				return out, err
 			}
 		case op.User != nil:
@@ -185,12 +196,14 @@ func (s *Service) runSourceInstall(ctx context.Context, src *domain.SourceInstal
 	}
 
 	buildSpec := domain.BuildSpec{
-		Strategy:      domain.BuildStrategy(src.Strategy),
-		Prefix:        prefix,
-		Flags:         interpolation.ReplaceAll(src.Flags, lookup),
-		Jobs:          src.Jobs,
-		InstallTarget: interpolation.Replace(src.InstallTarget, lookup),
-		Verbose:       sctx.Verbose,
+		Strategy:        domain.BuildStrategy(src.Strategy),
+		ConfigureScript: interpolation.Replace(src.ConfigureScript, lookup),
+		BuildTarget:     interpolation.Replace(src.BuildTarget, lookup),
+		Prefix:          prefix,
+		Flags:           interpolation.ReplaceAll(src.Flags, lookup),
+		Jobs:            src.Jobs,
+		InstallTarget:   interpolation.Replace(src.InstallTarget, lookup),
+		Verbose:         sctx.Verbose,
 	}
 	compRes, err := s.compiler.Build(ctx, domain.CompileRequest{
 		Spec:      buildSpec,
@@ -327,7 +340,36 @@ func buildStepEnv(stepEnv, vars map[string]string, lookup interpolation.Lookup) 
 }
 
 func hasFSOps(op domain.Operation) bool {
-	return len(op.Mkdir) > 0 || len(op.Chown) > 0 || len(op.Chmod) > 0 || len(op.Copy) > 0 || len(op.Touch) > 0
+	return len(op.Mkdir) > 0 || len(op.Chown) > 0 || len(op.Chmod) > 0 ||
+		len(op.Copy) > 0 || len(op.Move) > 0 || len(op.Symlink) > 0 ||
+		len(op.Write) > 0 || len(op.Remove) > 0 || op.Prune != nil ||
+		len(op.Touch) > 0
+}
+
+func interpolateExec(e *domain.ExecOp, l interpolation.Lookup) *domain.ExecOp {
+	out := &domain.ExecOp{
+		Cmd:  interpolation.Replace(e.Cmd, l),
+		Args: interpolation.ReplaceAll(e.Args, l),
+		Dir:  interpolation.Replace(e.Dir, l),
+	}
+	if len(e.Env) > 0 {
+		out.Env = make(map[string]string, len(e.Env))
+		for k, v := range e.Env {
+			out.Env[k] = interpolation.Replace(v, l)
+		}
+	}
+	return out
+}
+
+func interpolateSeedPkg(sp *domain.SeedPkgOp, l interpolation.Lookup) *domain.SeedPkgOp {
+	return &domain.SeedPkgOp{
+		Dest:      interpolation.Replace(sp.Dest, l),
+		ABI:       interpolation.Replace(sp.ABI, l),
+		Origin:    interpolation.Replace(sp.Origin, l),
+		Runtime:   interpolation.ReplaceAll(sp.Runtime, l),
+		Receipts:  interpolation.ReplaceAll(sp.Receipts, l),
+		KeepGconv: interpolation.ReplaceAll(sp.KeepGconv, l),
+	}
 }
 
 func interpolateUser(u *domain.UserOp, lookup interpolation.Lookup) *domain.UserOp {
@@ -352,7 +394,27 @@ func interpolateFS(op domain.Operation, l interpolation.Lookup) domain.Operation
 		out.Chmod = append(out.Chmod, domain.ChmodOp{Path: r(c.Path), Mode: r(c.Mode)})
 	}
 	for _, c := range op.Copy {
-		out.Copy = append(out.Copy, domain.CopyOp{From: r(c.From), To: r(c.To), Mode: r(c.Mode)})
+		out.Copy = append(out.Copy, domain.CopyOp{From: r(c.From), To: r(c.To), Mode: r(c.Mode), Recursive: c.Recursive, PreserveLinks: c.PreserveLinks})
+	}
+	for _, mv := range op.Move {
+		out.Move = append(out.Move, domain.MoveOp{From: r(mv.From), To: r(mv.To)})
+	}
+	for _, sl := range op.Symlink {
+		out.Symlink = append(out.Symlink, domain.SymlinkOp{Target: r(sl.Target), Link: r(sl.Link), Force: sl.Force})
+	}
+	for _, w := range op.Write {
+		out.Write = append(out.Write, domain.WriteOp{Path: r(w.Path), Content: r(w.Content), Mode: r(w.Mode), Owner: r(w.Owner), Append: w.Append})
+	}
+	if len(op.Remove) > 0 {
+		out.Remove = interpolation.ReplaceAll(op.Remove, l)
+	}
+	if op.Prune != nil {
+		out.Prune = &domain.PruneOp{
+			Root:  r(op.Prune.Root),
+			Dirs:  interpolation.ReplaceAll(op.Prune.Dirs, l),
+			Names: interpolation.ReplaceAll(op.Prune.Names, l),
+			Keep:  interpolation.ReplaceAll(op.Prune.Keep, l),
+		}
 	}
 	if len(op.Touch) > 0 {
 		out.Touch = interpolation.ReplaceAll(op.Touch, l)

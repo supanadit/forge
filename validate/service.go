@@ -31,6 +31,15 @@ func NewService(r ManifestReader) *Service {
 
 // Validate loads the manifest at path and checks it for structural problems.
 func (s *Service) Validate(ctx context.Context, path string) (domain.ValidationResult, error) {
+	return s.validate(ctx, path, false)
+}
+
+// ValidateNoRaw validates the manifest and rejects any raw shell operation.
+func (s *Service) ValidateNoRaw(ctx context.Context, path string) (domain.ValidationResult, error) {
+	return s.validate(ctx, path, true)
+}
+
+func (s *Service) validate(ctx context.Context, path string, noRaw bool) (domain.ValidationResult, error) {
 	m, err := s.reader.Load(ctx, path)
 	if err != nil {
 		return domain.ValidationResult{}, err
@@ -49,7 +58,7 @@ func (s *Service) Validate(ctx context.Context, path string) (domain.ValidationR
 			res.Errors = append(res.Errors, fmt.Sprintf("step %q has no operations", st.Name))
 			continue
 		}
-		validateOps(st.Name, st.Ops, &res)
+		validateOps(st.Name, st.Ops, noRaw, &res)
 	}
 
 	if err := checkGraph(m.Steps); err != nil {
@@ -58,8 +67,11 @@ func (s *Service) Validate(ctx context.Context, path string) (domain.ValidationR
 	return res, nil
 }
 
-func validateOps(stepName string, ops []domain.Operation, res *domain.ValidationResult) {
+func validateOps(stepName string, ops []domain.Operation, noRaw bool, res *domain.ValidationResult) {
 	for _, op := range ops {
+		if noRaw && op.Raw != "" {
+			res.Errors = append(res.Errors, fmt.Sprintf("step %q: raw shell op is disallowed (--no-raw)", stepName))
+		}
 		if op.Packages != nil {
 			validatePackages(stepName, op.Packages, res)
 		}
@@ -69,8 +81,8 @@ func validateOps(stepName string, ops []domain.Operation, res *domain.Validation
 					res.Errors = append(res.Errors, fmt.Sprintf("step %q: %s", stepName, err.Error()))
 				}
 			}
-			validateOps(stepName, src.Before, res)
-			validateOps(stepName, src.After, res)
+			validateOps(stepName, src.Before, noRaw, res)
+			validateOps(stepName, src.After, noRaw, res)
 		}
 	}
 }

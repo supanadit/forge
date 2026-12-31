@@ -307,6 +307,42 @@ func (_c *Runtime_Verify_Call) RunAndReturn(run func([]domain.VerifyCheck) error
 	return _c
 }
 
+// RunExec provides a mock function with given fields: ctx, req
+func (_m *Runtime) RunExec(ctx context.Context, req domain.ExecRequest) error {
+	ret := _m.Called(ctx, req)
+
+	if len(ret) == 0 {
+		panic("no return value specified for RunExec")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(context.Context, domain.ExecRequest) error); ok {
+		r0 = rf(ctx, req)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// RunSeedPkg provides a mock function with given fields: ctx, sp, verbose
+func (_m *Runtime) RunSeedPkg(ctx context.Context, sp *domain.SeedPkgOp, verbose bool) error {
+	ret := _m.Called(ctx, sp, verbose)
+
+	if len(ret) == 0 {
+		panic("no return value specified for RunSeedPkg")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(context.Context, *domain.SeedPkgOp, bool) error); ok {
+		r0 = rf(ctx, sp, verbose)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
 // NewRuntime creates a new instance of Runtime. It also registers a testing interface on the mock and a cleanup function to assert the mocks expectations.
 // The first argument is typically a *testing.T value.
 func NewRuntime(t interface {

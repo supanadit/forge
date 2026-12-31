@@ -79,6 +79,34 @@ func (_c *ValidateService_Validate_Call) RunAndReturn(run func(context.Context, 
 	return _c
 }
 
+// ValidateNoRaw provides a mock function with given fields: ctx, manifestPath
+func (_m *ValidateService) ValidateNoRaw(ctx context.Context, manifestPath string) (domain.ValidationResult, error) {
+	ret := _m.Called(ctx, manifestPath)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ValidateNoRaw")
+	}
+
+	var r0 domain.ValidationResult
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, string) (domain.ValidationResult, error)); ok {
+		return rf(ctx, manifestPath)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, string) domain.ValidationResult); ok {
+		r0 = rf(ctx, manifestPath)
+	} else {
+		r0 = ret.Get(0).(domain.ValidationResult)
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context, string) error); ok {
+		r1 = rf(ctx, manifestPath)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
 // NewValidateService creates a new instance of ValidateService. It also registers a testing interface on the mock and a cleanup function to assert the mocks expectations.
 // The first argument is typically a *testing.T value.
 func NewValidateService(t interface {

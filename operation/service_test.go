@@ -115,3 +115,37 @@ func TestRun_IdempotentSourceAndBinarySkipWhenVerified(t *testing.T) {
 	assert.Empty(t, comp.gotCompile.SourceDir, "compiler must not run when verify already passes")
 	rt.AssertExpectations(t)
 }
+
+func TestRun_InterpolatesExecWriteAndSourceBuildTarget(t *testing.T) {
+	rt := new(mocks.Runtime)
+	pk := new(mocks.PackageInstaller)
+	comp := &stubCompiler{}
+
+	rt.On("RunExec", mock.Anything, mock.MatchedBy(func(r domain.ExecRequest) bool {
+		return r.Op.Exec != nil && r.Op.Exec.Cmd == "/sbin/ldconfig" && len(r.Op.Exec.Args) == 2 && r.Op.Exec.Args[1] == "/rootfs"
+	})).Return(nil).Once()
+	rt.On("RunFS", mock.Anything, mock.MatchedBy(func(r domain.ExecRequest) bool {
+		return len(r.Op.Write) == 1 && r.Op.Write[0].Path == "/rootfs/etc/timezone" && r.Op.Write[0].Content == "UTC\n"
+	})).Return(nil).Once()
+
+	svc := NewService(rt, pk, stubFetcher{dir: "/src"}, comp)
+	_, err := svc.Run(context.Background(), RunRequest{
+		Ops: []domain.Operation{
+			{Write: []domain.WriteOp{{Path: "${R}/etc/timezone", Content: "UTC\n"}}},
+			{Exec: &domain.ExecOp{Cmd: "/sbin/ldconfig", Args: []string{"-r", "${R}"}}},
+			{SourceInstall: &domain.SourceInstall{
+				Type:            "archive",
+				URL:             "https://example.com/openssl.tar.gz",
+				Strategy:        "configure",
+				ConfigureScript: "./Configure",
+				BuildTarget:     "build_libs",
+				Prefix:          "/opt/forge",
+			}},
+		},
+		Context: domain.StepContext{Vars: map[string]string{"R": "/rootfs"}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "./Configure", comp.gotCompile.Spec.ConfigureScript)
+	assert.Equal(t, "build_libs", comp.gotCompile.Spec.BuildTarget)
+	rt.AssertExpectations(t)
+}

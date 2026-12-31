@@ -107,3 +107,22 @@ func TestValidate_SourceInstallChecksum(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateNoRaw(t *testing.T) {
+	svc := newTestService(t, domain.Manifest{
+		Steps: []domain.Step{
+			{Name: "top", Ops: []domain.Operation{{Raw: "echo hi"}}},
+			{Name: "nested", Ops: []domain.Operation{{SourceInstall: &domain.SourceInstall{
+				Type:   "archive",
+				URL:    "https://example.com/a.tar.gz",
+				After:  []domain.Operation{{Raw: "make"}},
+			}}}},
+			{Name: "clean", Ops: []domain.Operation{{Write: []domain.WriteOp{{Path: "/tmp/a", Content: "ok"}}}}},
+		},
+	}, nil)
+	res, err := svc.ValidateNoRaw(context.Background(), "x")
+	require.NoError(t, err)
+	assert.Len(t, res.Errors, 2)
+	assert.Contains(t, res.Errors[0], "--no-raw")
+	assert.Contains(t, res.Errors[1], "--no-raw")
+}
