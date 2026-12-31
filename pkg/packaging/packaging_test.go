@@ -103,3 +103,10 @@ func TestParseDebianCopyrightLicense(t *testing.T) {
 	assert.Equal(t, "MIT", parseDebianCopyrightLicense(content))
 	assert.Equal(t, "", parseDebianCopyrightLicense("plain copyright notice"))
 }
+
+func TestIsEssentialControl(t *testing.T) {
+	assert.True(t, isEssentialControl("Package: bash\nPriority: required\nEssential: yes\n"))
+	assert.True(t, isEssentialControl("Package: apt\nPriority: important\nProtected: yes\n"))
+	assert.True(t, isEssentialControl("Package: base-files\nEssential: yes\n"))
+	assert.False(t, isEssentialControl("Package: nano\nPriority: optional\n"))
+}

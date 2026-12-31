@@ -90,9 +90,19 @@ func isEssentialPkg(pkg string) bool {
 	if err != nil {
 		return false
 	}
-	for _, line := range strings.Split(string(out), "\n") {
-		if strings.HasPrefix(line, "Priority:") {
-			return strings.TrimSpace(strings.TrimPrefix(line, "Priority:")) == "required"
+	return isEssentialControl(string(out))
+}
+
+func isEssentialControl(status string) bool {
+	for _, line := range strings.Split(status, "\n") {
+		if strings.HasPrefix(line, "Priority:") && strings.TrimSpace(strings.TrimPrefix(line, "Priority:")) == "required" {
+			return true
+		}
+		if strings.HasPrefix(line, "Essential:") && strings.EqualFold(strings.TrimSpace(strings.TrimPrefix(line, "Essential:")), "yes") {
+			return true
+		}
+		if strings.HasPrefix(line, "Protected:") && strings.EqualFold(strings.TrimSpace(strings.TrimPrefix(line, "Protected:")), "yes") {
+			return true
 		}
 	}
 	return false
