@@ -19,6 +19,7 @@ import (
 	"github.com/supanadit/forge/internal/cli"
 	"github.com/supanadit/forge/internal/cli/args"
 	"github.com/supanadit/forge/internal/repository/disk"
+	"github.com/supanadit/forge/internal/repository/oci"
 	"github.com/supanadit/forge/internal/repository/posix"
 	"github.com/supanadit/forge/manifest"
 	"github.com/supanadit/forge/operation"
@@ -68,6 +69,7 @@ func main() {
 			fx.Annotate(func(r *disk.SBOMRepository) sbom.SBOMWriter { return r }),
 			fx.Annotate(func(r *disk.SBOMRepository) sbom.ReceiptReader { return r }),
 			fx.Annotate(disk.NewPackRepository, fx.As(new(pack.PackWriter))),
+			fx.Annotate(oci.NewPackagesRepository, fx.As(new(packages.OCIInstaller))),
 			fx.Annotate(posix.NewOperationRunner, fx.As(new(operation.Runtime))),
 			fx.Annotate(packaging.NewChecker, fx.As(new(cache.PackageChecker))),
 			fx.Annotate(func() (cache.CacheStore, error) { return disk.NewCacheStore(cacheDir) }),
@@ -106,6 +108,7 @@ func main() {
 			fx.Annotate(func(svc *cache.Service) cli.CacheCleaner { return svc }),
 		),
 		fx.Invoke(
+			func(p *packages.Service, i packages.OCIInstaller) { p.SetOCIInstaller(i) },
 			args.RegisterRootCmd,
 			args.RegisterInitCmd,
 			cli.NewBuildHandler,

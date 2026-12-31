@@ -6,6 +6,8 @@ package domain
 type Manifest struct {
 	// Project is the metadata about the project being built.
 	Project Project
+	// Registry configures the OCI package registry for declarative `pkg` ops.
+	Registry Registry
 	// Vars are the default build variables (key -> value). They are
 	// overridden by environment variables and CLI -var flags at build time.
 	Vars map[string]string
@@ -14,6 +16,14 @@ type Manifest struct {
 	// Includes are the resolved include sources (file paths) that contributed
 	// steps to this manifest. Used for diagnostics.
 	Includes []string
+}
+
+// Registry configures an OCI package registry used by `pkg` ops.
+type Registry struct {
+	URL  string
+	ABI  string
+	Arch string
+	Root string
 }
 
 // Project describes the project being built.

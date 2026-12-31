@@ -33,6 +33,7 @@ type Runtime interface {
 //go:generate mockery --name PackageInstaller
 type PackageInstaller interface {
 	Install(ctx context.Context, op *domain.PackagesOp, sctx domain.StepContext) error
+	InstallOCI(ctx context.Context, op *domain.PkgOp, sctx domain.StepContext) error
 }
 
 // SourceFetcher acquires source trees or archives.
@@ -119,6 +120,10 @@ func (s *Service) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 		case hasFSOps(op):
 			fsOp := interpolateFS(op, lookup)
 			if err := s.runtime.RunFS(ctx, domain.ExecRequest{Op: fsOp, Dir: req.Dir, Env: env, Verbose: req.Context.Verbose}); err != nil {
+				return out, err
+			}
+		case op.Pkg != nil:
+			if err := s.packages.InstallOCI(ctx, interpolatePkg(op.Pkg, lookup), req.Context); err != nil {
 				return out, err
 			}
 		case op.Packages != nil:
@@ -359,6 +364,14 @@ func interpolateExec(e *domain.ExecOp, l interpolation.Lookup) *domain.ExecOp {
 		}
 	}
 	return out
+}
+
+func interpolatePkg(p *domain.PkgOp, l interpolation.Lookup) *domain.PkgOp {
+	return &domain.PkgOp{
+		Build:   interpolation.ReplaceAll(p.Build, l),
+		Runtime: interpolation.ReplaceAll(p.Runtime, l),
+		Remove:  interpolation.ReplaceAll(p.Remove, l),
+	}
 }
 
 func interpolateSeedPkg(sp *domain.SeedPkgOp, l interpolation.Lookup) *domain.SeedPkgOp {

@@ -33,4 +33,5 @@ type StepContext struct {
 	NoCache    bool
 	PkgManager string
 	DestDir    string
+	Registry   Registry
 }

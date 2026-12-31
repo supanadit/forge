@@ -67,3 +67,36 @@ func TestCleanup_PreservesMultipleVirtualGroups(t *testing.T) {
 		packaging.VirtualGroup([]string{"bison", "flex"}),
 	}, fm.cleaned.Groups)
 }
+
+type fakeOCI struct {
+	installed []string
+	removed   []string
+}
+
+func (f *fakeOCI) Install(_ context.Context, req domain.OCIInstallRequest) ([]string, error) {
+	var out []string
+	for _, s := range req.Specs {
+		f.installed = append(f.installed, s)
+		out = append(out, s)
+	}
+	return out, nil
+}
+
+func (f *fakeOCI) Remove(_ context.Context, names []string, _ string, _ bool) error {
+	f.removed = append(f.removed, names...)
+	return nil
+}
+
+func TestInstallOCI_CleanupRemovesBuildOnly(t *testing.T) {
+	fo := &fakeOCI{}
+	svc := NewService()
+	svc.SetOCIInstaller(fo)
+
+	err := svc.InstallOCI(context.Background(), &domain.PkgOp{
+		Build:   []string{"openssl-dev", "openssl"},
+		Runtime: []string{"openssl"},
+	}, domain.StepContext{Registry: domain.Registry{URL: "oci://example.com/pkg", ABI: "v1"}})
+	require.NoError(t, err)
+	require.NoError(t, svc.Cleanup(context.Background(), false))
+	assert.Equal(t, []string{"openssl-dev"}, fo.removed)
+}

@@ -15,6 +15,20 @@ type ConditionalApt struct {
 	Packages []string
 }
 
+// PkgOp installs and removes forge OCI package images using receipts.
+type PkgOp struct {
+	Build   []string
+	Runtime []string
+	Remove  []string
+}
+
+// OCIInstallRequest carries inputs for pulling and unpacking OCI package images.
+type OCIInstallRequest struct {
+	Registry Registry
+	Specs    []string
+	Verbose  bool
+}
+
 // VersionCondition is a structured, deterministic version comparison.
 type VersionCondition struct {
 	Var string

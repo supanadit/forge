@@ -16,6 +16,7 @@ type OperationDTO struct {
 	Touch    []string          `toml:"touch"`
 	Exec     *ExecOpDTO        `toml:"exec"`
 	SeedPkg  *SeedPkgDTO       `toml:"seed_pkg"`
+	Pkg      *PkgOpDTO         `toml:"pkg"`
 	Packages *PackagesOpDTO    `toml:"packages"`
 	Source   *SourceInstallDTO `toml:"source_install"`
 	Binary   *BinaryInstallDTO `toml:"binary_install"`
@@ -68,6 +69,13 @@ type ExecOpDTO struct {
 	Args []string          `toml:"args"`
 	Dir  string            `toml:"dir"`
 	Env  map[string]string `toml:"env"`
+}
+
+// PkgOpDTO installs/removes OCI forge package images.
+type PkgOpDTO struct {
+	Build   []string `toml:"build"`
+	Runtime []string `toml:"runtime"`
+	Remove  []string `toml:"remove"`
 }
 
 // SeedPkgDTO copies runtime libraries and writes receipts from a seed distro.

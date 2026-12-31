@@ -70,6 +70,24 @@ func (_c *PackageInstaller_Install_Call) RunAndReturn(run func(context.Context, 
 	return _c
 }
 
+// InstallOCI provides a mock function with given fields: ctx, op, sctx
+func (_m *PackageInstaller) InstallOCI(ctx context.Context, op *domain.PkgOp, sctx domain.StepContext) error {
+	ret := _m.Called(ctx, op, sctx)
+
+	if len(ret) == 0 {
+		panic("no return value specified for InstallOCI")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(context.Context, *domain.PkgOp, domain.StepContext) error); ok {
+		r0 = rf(ctx, op, sctx)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
 // NewPackageInstaller creates a new instance of PackageInstaller. It also registers a testing interface on the mock and a cleanup function to assert the mocks expectations.
 // The first argument is typically a *testing.T value.
 func NewPackageInstaller(t interface {

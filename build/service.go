@@ -81,9 +81,12 @@ func (s *Service) Build(ctx context.Context, manifestPath string, opts domain.Bu
 	}
 
 	vars := resolveVars(m.Vars, opts.VarOverrides)
+	lookup := interpolation.EnvLookup(vars)
+	reg := resolveRegistry(m.Registry, lookup)
 	state := &runState{
 		byName:   byName,
 		vars:     vars,
+		registry: reg,
 		project:  m.Project.Name,
 		opts:     opts,
 		previous: make(map[string]domain.StepResult, len(m.Steps)),
@@ -139,6 +142,7 @@ type runState struct {
 	mu       sync.Mutex
 	byName   map[string]domain.Step
 	vars     map[string]string
+	registry domain.Registry
 	project  string
 	opts     domain.BuildOptions
 	previous map[string]domain.StepResult
@@ -200,6 +204,7 @@ func (s *Service) runOne(ctx context.Context, name string, st *runState) domain.
 		NoCache:    st.opts.NoCache,
 		PkgManager: st.opts.PkgManager,
 		DestDir:    st.opts.DestDir,
+		Registry:   st.registry,
 	}
 	res, err := s.executor.Execute(ctx, step, sctx)
 	if err != nil {
@@ -269,6 +274,28 @@ func dryRunResults(plan domain.ExecutionPlan) []domain.StepResult {
 		res = append(res, domain.StepResult{Name: name, Status: domain.StepStatusPending})
 	}
 	return res
+}
+
+func resolveRegistry(reg domain.Registry, lookup interpolation.Lookup) domain.Registry {
+	out := domain.Registry{
+		URL:  interpolation.Replace(reg.URL, lookup),
+		ABI:  interpolation.Replace(reg.ABI, lookup),
+		Arch: interpolation.Replace(reg.Arch, lookup),
+		Root: interpolation.Replace(reg.Root, lookup),
+	}
+	if out.URL == "" {
+		out.URL = os.Getenv("FORGE_REGISTRY")
+	}
+	if out.ABI == "" {
+		out.ABI = os.Getenv("FORGE_ABI")
+	}
+	if out.Arch == "" {
+		out.Arch = os.Getenv("FORGE_ARCH")
+	}
+	if out.Root == "" {
+		out.Root = os.Getenv("FORGE_ROOT")
+	}
+	return out
 }
 
 func resolveVars(manifestVars map[string]string, overrides []string) map[string]string {

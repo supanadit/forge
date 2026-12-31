@@ -54,6 +54,9 @@ func mapOperations(dtos []OperationDTO) []domain.Operation {
 				Runtime: d.SeedPkg.Runtime, Receipts: d.SeedPkg.Receipts, KeepGconv: d.SeedPkg.KeepGconv,
 			}
 		}
+		if d.Pkg != nil {
+			op.Pkg = &domain.PkgOp{Build: d.Pkg.Build, Runtime: d.Pkg.Runtime, Remove: d.Pkg.Remove}
+		}
 		if d.Packages != nil {
 			op.Packages = mapPackages(d.Packages)
 		}

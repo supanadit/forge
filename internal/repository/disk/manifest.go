@@ -70,6 +70,12 @@ func resolveManifestFile(ctx context.Context, path string, visited map[string]bo
 			SBOM:        dto.Project.SBOM,
 			Slim:        dto.Project.Slim,
 		},
+		Registry: domain.Registry{
+			URL:  dto.Registry.URL,
+			ABI:  dto.Registry.ABI,
+			Arch: dto.Registry.Arch,
+			Root: dto.Registry.Root,
+		},
 		Vars: dto.Vars,
 	}
 
@@ -83,6 +89,9 @@ func resolveManifestFile(ctx context.Context, path string, visited map[string]bo
 			return domain.Manifest{}, err
 		}
 		doc.Steps = append(doc.Steps, sub.Steps...)
+		if doc.Registry.URL == "" && sub.Registry.URL != "" {
+			doc.Registry = sub.Registry
+		}
 		doc.Includes = append(doc.Includes, filepath.Clean(incPath))
 		doc.Includes = append(doc.Includes, sub.Includes...)
 	}

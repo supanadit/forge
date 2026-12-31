@@ -11,9 +11,18 @@ import (
 // ManifestDTO is the raw TOML representation of a forge manifest.
 type ManifestDTO struct {
 	Project    ProjectDTO        `toml:"project"`
+	Registry   RegistryDTO       `toml:"registry"`
 	Vars       map[string]string `toml:"vars"`
 	Includes   []IncludeDTO      `toml:"includes"`
 	Components []ComponentDTO    `toml:"components"`
+}
+
+// RegistryDTO configures an OCI package registry.
+type RegistryDTO struct {
+	URL  string `toml:"url"`
+	ABI  string `toml:"abi"`
+	Arch string `toml:"arch"`
+	Root string `toml:"root"`
 }
 
 // ProjectDTO holds project metadata.

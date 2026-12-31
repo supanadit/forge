@@ -72,6 +72,9 @@ func validateOps(stepName string, ops []domain.Operation, noRaw bool, res *domai
 		if noRaw && op.Raw != "" {
 			res.Errors = append(res.Errors, fmt.Sprintf("step %q: raw shell op is disallowed (--no-raw)", stepName))
 		}
+		if op.Pkg != nil {
+			validatePkg(stepName, op.Pkg, res)
+		}
 		if op.Packages != nil {
 			validatePackages(stepName, op.Packages, res)
 		}
@@ -83,6 +86,19 @@ func validateOps(stepName string, ops []domain.Operation, noRaw bool, res *domai
 			}
 			validateOps(stepName, src.Before, noRaw, res)
 			validateOps(stepName, src.After, noRaw, res)
+		}
+	}
+}
+
+func validatePkg(stepName string, p *domain.PkgOp, res *domain.ValidationResult) {
+	if len(p.Build) == 0 && len(p.Runtime) == 0 && len(p.Remove) == 0 {
+		res.Errors = append(res.Errors, fmt.Sprintf("step %q: pkg op requires build, runtime, or remove packages", stepName))
+		return
+	}
+	build := toSet(p.Build)
+	for _, spec := range p.Runtime {
+		if build[spec] {
+			res.Errors = append(res.Errors, fmt.Sprintf("step %q: pkg %q appears in both build and runtime", stepName, spec))
 		}
 	}
 }

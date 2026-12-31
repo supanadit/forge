@@ -24,6 +24,7 @@ type Operation struct {
 	Touch         []string
 	Exec          *ExecOp
 	SeedPkg       *SeedPkgOp
+	Pkg           *PkgOp
 	Packages      *PackagesOp
 	SourceInstall *SourceInstall
 	BinaryInstall *BinaryInstall
