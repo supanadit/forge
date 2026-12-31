@@ -49,6 +49,7 @@ type CompileResult struct {
 // InstallRequest carries all inputs needed to install a built source tree.
 type InstallRequest struct {
 	BuildDir string
+	DestDir  string
 	Spec     BuildSpec
 	Env      []string
 	Verbose  bool

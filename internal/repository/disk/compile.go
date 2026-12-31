@@ -57,9 +57,13 @@ func (r *CompileRepository) Install(ctx context.Context, req domain.InstallReque
 	if req.Spec.Strategy == domain.BuildStrategyNone {
 		return nil
 	}
+	env := append([]string(nil), req.Env...)
+	if req.DestDir != "" {
+		env = append(env, "DESTDIR="+req.DestDir, "FORGE_DESTDIR="+req.DestDir)
+	}
 	if req.Spec.Strategy == domain.BuildStrategyMeson {
 		cmd := exec.Command("ninja", "-C", req.BuildDir, "install")
-		if err := runCmd(ctx, cmd, process.Spec{Dir: req.BuildDir, Env: mergeEnv(req.Env), Verbose: req.Verbose}); err != nil {
+		if err := runCmd(ctx, cmd, process.Spec{Dir: req.BuildDir, Env: mergeEnv(env), Verbose: req.Verbose}); err != nil {
 			return fmt.Errorf("ninja install: %w", err)
 		}
 		return nil
@@ -69,6 +73,9 @@ func (r *CompileRepository) Install(ctx context.Context, req domain.InstallReque
 		target = req.Spec.InstallTarget
 	}
 	args := []string{target}
+	if req.DestDir != "" {
+		args = append(args, "DESTDIR="+req.DestDir)
+	}
 	if req.Spec.Jobs > 0 {
 		args = append(args, fmt.Sprintf("-j%d", req.Spec.Jobs))
 	}
@@ -77,7 +84,7 @@ func (r *CompileRepository) Install(ctx context.Context, req domain.InstallReque
 		args = append(args, req.Spec.Flags...)
 	}
 	cmd := exec.Command("make", args...)
-	if err := runCmd(ctx, cmd, process.Spec{Dir: req.BuildDir, Env: mergeEnv(req.Env), Verbose: req.Verbose}); err != nil {
+	if err := runCmd(ctx, cmd, process.Spec{Dir: req.BuildDir, Env: mergeEnv(env), Verbose: req.Verbose}); err != nil {
 		return fmt.Errorf("make %s: %w", target, err)
 	}
 	return nil

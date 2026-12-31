@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"github.com/supanadit/forge/domain"
 	"github.com/supanadit/forge/internal/repository"
@@ -48,4 +50,42 @@ func (r *SBOMRepository) Write(path string, doc domain.SBOMDocument) error {
 		return err
 	}
 	return os.Rename(tmpPath, path)
+}
+
+// ReadReceipts loads all *.json package receipts from dir. Missing directories
+// return nil without error so manifests without installed receipts keep working.
+func (r *SBOMRepository) ReadReceipts(dir string) ([]domain.PackageReceipt, error) {
+	if dir == "" {
+		return nil, nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var names []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
+			names = append(names, e.Name())
+		}
+	}
+	slices.Sort(names)
+
+	receipts := make([]domain.PackageReceipt, 0, len(names))
+	for _, name := range names {
+		raw, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			return nil, err
+		}
+		rec, err := repository.DecodeReceipt(raw)
+		if err != nil {
+			return nil, err
+		}
+		if rec.Name != "" {
+			receipts = append(receipts, rec)
+		}
+	}
+	return receipts, nil
 }

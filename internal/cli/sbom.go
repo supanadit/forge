@@ -29,14 +29,15 @@ func NewSBOMHandler(root *cobra.Command, svc SBOMService) {
 
 func (h *SBOMHandler) sbomCmd() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "sbom <manifest.toml>",
-		Short: "Generate a CycloneDX 1.5 JSON SBOM from a forge manifest",
-		Args:  cobra.ExactArgs(1),
+		Use:   "sbom [manifest.toml]",
+		Short: "Generate a CycloneDX 1.5 JSON SBOM from a forge manifest and/or installed receipts",
+		Args:  cobra.MaximumNArgs(1),
 		RunE:  h.run,
 	}
 	cmd.Flags().StringP("output", "o", "-", "Output file path ('-' for stdout)")
 	cmd.Flags().StringArray("var", nil, "Override manifest var (KEY=VALUE)")
 	cmd.Flags().String("pkg-manager", "", "Override OS package manager detection (apt, dnf, yum, apk)")
+	cmd.Flags().String("receipts-dir", "/var/lib/forge/installed", "Directory containing installed forge package receipts")
 	return cmd
 }
 
@@ -44,11 +45,18 @@ func (h *SBOMHandler) run(cmd *cobra.Command, args []string) error {
 	output, _ := cmd.Flags().GetString("output")
 	varOverrides, _ := cmd.Flags().GetStringArray("var")
 	pkgManager, _ := cmd.Flags().GetString("pkg-manager")
+	receiptsDir, _ := cmd.Flags().GetString("receipts-dir")
 
-	doc, err := h.svc.Generate(cmd.Context(), args[0], domain.SBOMOptions{
+	var manifestPath string
+	if len(args) > 0 {
+		manifestPath = args[0]
+	}
+
+	doc, err := h.svc.Generate(cmd.Context(), manifestPath, domain.SBOMOptions{
 		OutputPath:   output,
 		VarOverrides: varOverrides,
 		PkgManager:   pkgManager,
+		ReceiptDir:   receiptsDir,
 	})
 	if err != nil {
 		fmt.Fprintf(cmd.ErrOrStderr(), "❌ %v\n", err)

@@ -49,23 +49,38 @@ type SBOMWriter interface {
 	Write(path string, doc domain.SBOMDocument) error
 }
 
+// ReceiptReader loads installed forge package receipts from disk.
+//
+//go:generate mockery --name ReceiptReader
+type ReceiptReader interface {
+	ReadReceipts(dir string) ([]domain.PackageReceipt, error)
+}
+
 // Service builds and writes SBOM documents.
 type Service struct {
-	reader SBOMManifestReader
-	writer SBOMWriter
+	reader   SBOMManifestReader
+	writer   SBOMWriter
+	receipts ReceiptReader
 }
 
 // NewService creates an SBOM service.
-func NewService(r SBOMManifestReader, w SBOMWriter) *Service {
-	return &Service{reader: r, writer: w}
+func NewService(r SBOMManifestReader, w SBOMWriter, rr ReceiptReader) *Service {
+	return &Service{reader: r, writer: w, receipts: rr}
 }
 
-// Generate loads manifestPath, resolves variables, builds the SBOM document,
-// and writes it to opts.OutputPath when non-empty.
+// Generate loads manifestPath (when non-empty), resolves variables, merges
+// installed package receipts, builds the SBOM document, and writes it to
+// opts.OutputPath when non-empty.
 func (s *Service) Generate(ctx context.Context, manifestPath string, opts domain.SBOMOptions) (domain.SBOMDocument, error) {
-	m, err := s.reader.Load(ctx, manifestPath)
-	if err != nil {
-		return domain.SBOMDocument{}, err
+	var m domain.Manifest
+	if manifestPath != "" {
+		var err error
+		m, err = s.reader.Load(ctx, manifestPath)
+		if err != nil {
+			return domain.SBOMDocument{}, err
+		}
+	} else {
+		m.Project = domain.Project{Name: "image"}
 	}
 	return s.GenerateFromManifest(ctx, domain.SBOMInput{
 		Manifest: m,
@@ -100,6 +115,19 @@ func (s *Service) GenerateFromManifest(_ context.Context, in domain.SBOMInput) (
 		}
 	}
 
+	receiptDir := in.Options.ReceiptDir
+	if receiptDir == "" {
+		receiptDir = "/var/lib/forge/installed"
+	}
+	var receiptDeps []domain.SBOMDependency
+	if s.receipts != nil {
+		recs, err := s.receipts.ReadReceipts(receiptDir)
+		if err != nil {
+			return domain.SBOMDocument{}, err
+		}
+		receiptDeps = col.collectReceipts(recs)
+	}
+
 	rootRef := "forge:project:" + m.Project.Name
 	if m.Project.Name == "" {
 		rootRef = "forge:project:root"
@@ -109,6 +137,7 @@ func (s *Service) GenerateFromManifest(_ context.Context, in domain.SBOMInput) (
 		rootDeps = append(rootDeps, c.Ref)
 	}
 	doc.Dependencies = append(doc.Dependencies, domain.SBOMDependency{Ref: rootRef, DependsOn: rootDeps})
+	doc.Dependencies = append(doc.Dependencies, receiptDeps...)
 
 	for _, st := range m.Steps {
 		var depRefs []string
@@ -146,7 +175,95 @@ func (c *collector) add(stepName string, comp domain.SBOMComponent) {
 	}
 	c.seenRef[comp.Ref] = true
 	c.doc.Components = append(c.doc.Components, comp)
-	c.stepRefs[stepName] = append(c.stepRefs[stepName], comp.Ref)
+	if stepName != "" {
+		c.stepRefs[stepName] = append(c.stepRefs[stepName], comp.Ref)
+	}
+}
+
+func (c *collector) collectReceipts(recs []domain.PackageReceipt) []domain.SBOMDependency {
+	if len(recs) == 0 {
+		return nil
+	}
+	seenNameVer := make(map[string]bool, len(c.doc.Components))
+	for _, existing := range c.doc.Components {
+		seenNameVer[existing.Name+"@"+existing.Version] = true
+	}
+
+	refByName := make(map[string]string, len(recs))
+	refByNameVer := make(map[string]string, len(recs))
+	for _, r := range recs {
+		ref := fmt.Sprintf("forge:pkg:%s", r.Name)
+		if r.Version != "" {
+			ref += "@" + r.Version
+		}
+		refByName[r.Name] = ref
+		if r.Version != "" {
+			refByNameVer[r.Name+"@"+r.Version] = ref
+		}
+		if seenNameVer[r.Name+"@"+r.Version] {
+			continue
+		}
+		seenNameVer[r.Name+"@"+r.Version] = true
+
+		props := map[string]string{"forge:receipt": "true"}
+		if r.Origin != "" {
+			props["forge:origin"] = r.Origin
+		}
+		if r.ABI != "" {
+			props["forge:abi"] = r.ABI
+		}
+		if r.Arch != "" {
+			props["forge:arch"] = r.Arch
+		}
+		if r.MinGLIBC != "" {
+			props["forge:min_glibc"] = r.MinGLIBC
+		}
+		compType := "library"
+		if r.Name == "ezx" {
+			compType = "application"
+		}
+		comp := domain.SBOMComponent{
+			Ref:         ref,
+			Type:        compType,
+			Name:        r.Name,
+			Version:     r.Version,
+			PURL:        r.PURL,
+			Scope:       "required",
+			DownloadURL: r.SourceURL,
+			Properties:  props,
+		}
+		if r.License != "" {
+			comp.Licenses = []string{r.License}
+		}
+		if r.SHA256 != "" {
+			comp.Hashes = []domain.SBOMHash{{Alg: "SHA-256", Content: r.SHA256}}
+		}
+		c.add("", comp)
+	}
+
+	var deps []domain.SBOMDependency
+	for _, r := range recs {
+		if len(r.Deps) == 0 {
+			continue
+		}
+		parentRef := refByName[r.Name]
+		var children []string
+		for _, d := range r.Deps {
+			if target, ok := refByNameVer[d]; ok {
+				children = append(children, target)
+			} else if name, _, ok := strings.Cut(d, "@"); ok {
+				if target, ok := refByName[name]; ok {
+					children = append(children, target)
+				}
+			} else if target, ok := refByName[d]; ok {
+				children = append(children, target)
+			}
+		}
+		if len(children) > 0 {
+			deps = append(deps, domain.SBOMDependency{Ref: parentRef, DependsOn: children})
+		}
+	}
+	return deps
 }
 
 func (c *collector) collect(stepName string, op domain.Operation, srcDir string) {

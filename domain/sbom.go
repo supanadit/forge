@@ -7,6 +7,7 @@ type SBOMOptions struct {
 	OutputPath   string
 	VarOverrides []string
 	PkgManager   string
+	ReceiptDir   string
 }
 
 // SBOMInput carries an already-loaded manifest and build context for SBOM generation.

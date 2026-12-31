@@ -12,6 +12,7 @@ type BuildOptions struct {
 	PkgManager   string
 	SBOMPath     string
 	Slim         bool
+	DestDir      string
 }
 
 // CleanupOptions configure post-build cleanup.
@@ -31,4 +32,5 @@ type StepContext struct {
 	CacheDir   string
 	NoCache    bool
 	PkgManager string
+	DestDir    string
 }

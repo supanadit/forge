@@ -87,13 +87,17 @@ func (s *Service) RunStep(ctx context.Context, ops []domain.Operation, sctx doma
 // Run executes ops sequentially with uniform placeholder interpolation.
 func (s *Service) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 	lookup := makeLookup(req.Context)
+	env := req.Env
+	if req.Context.DestDir != "" {
+		env = append(append([]string(nil), env...), "DESTDIR="+req.Context.DestDir, "FORGE_DESTDIR="+req.Context.DestDir)
+	}
 	var out RunResult
 
 	for _, op := range req.Ops {
 		switch {
 		case op.Raw != "":
 			rawOp := domain.Operation{Raw: interpolation.Replace(op.Raw, lookup)}
-			if err := s.runtime.RunRaw(ctx, domain.ExecRequest{Op: rawOp, Dir: req.Dir, Env: req.Env, Verbose: req.Context.Verbose}); err != nil {
+			if err := s.runtime.RunRaw(ctx, domain.ExecRequest{Op: rawOp, Dir: req.Dir, Env: env, Verbose: req.Context.Verbose}); err != nil {
 				return out, err
 			}
 		case op.User != nil:
@@ -103,7 +107,7 @@ func (s *Service) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 			}
 		case hasFSOps(op):
 			fsOp := interpolateFS(op, lookup)
-			if err := s.runtime.RunFS(ctx, domain.ExecRequest{Op: fsOp, Dir: req.Dir, Env: req.Env, Verbose: req.Context.Verbose}); err != nil {
+			if err := s.runtime.RunFS(ctx, domain.ExecRequest{Op: fsOp, Dir: req.Dir, Env: env, Verbose: req.Context.Verbose}); err != nil {
 				return out, err
 			}
 		case op.Packages != nil:
@@ -119,16 +123,17 @@ func (s *Service) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 				out = res
 			}
 		case op.BinaryInstall != nil:
-			if err := s.runBinaryInstall(ctx, op.BinaryInstall, lookup); err != nil {
+			if err := s.runBinaryInstall(ctx, op.BinaryInstall, req.Context, lookup); err != nil {
 				return out, err
 			}
 		case len(op.Verify) > 0:
-			if err := s.runtime.Verify(interpolateVerify(op.Verify, lookup)); err != nil {
+			checks := stageVerifyChecks(interpolateVerify(op.Verify, lookup), req.Context.DestDir)
+			if err := s.runtime.Verify(checks); err != nil {
 				return out, err
 			}
 		case op.Generate != nil:
 			genOp := domain.Operation{Generate: interpolateGenerate(op.Generate, lookup)}
-			if err := s.runtime.RunGenerate(ctx, domain.ExecRequest{Op: genOp, Dir: req.Dir, Env: req.Env, Verbose: req.Context.Verbose}); err != nil {
+			if err := s.runtime.RunGenerate(ctx, domain.ExecRequest{Op: genOp, Dir: req.Dir, Env: env, Verbose: req.Context.Verbose}); err != nil {
 				return out, err
 			}
 		}
@@ -138,10 +143,10 @@ func (s *Service) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 
 func (s *Service) runSourceInstall(ctx context.Context, src *domain.SourceInstall, sctx domain.StepContext, lookup interpolation.Lookup) (RunResult, error) {
 	prefix := interpolation.Replace(src.Prefix, lookup)
-	verifyChecks := interpolateVerify(src.Verify, lookup)
+	verifyChecks := stageVerifyChecks(interpolateVerify(src.Verify, lookup), sctx.DestDir)
 	// Idempotency: when explicit verify assertions are already satisfied on
-	// disk, skip re-fetching, compiling, and installing.
-	if len(verifyChecks) > 0 && s.runtime.Verify(verifyChecks) == nil {
+	// disk (and not staging into a fresh DESTDIR), skip re-fetching/compiling.
+	if sctx.DestDir == "" && len(verifyChecks) > 0 && s.runtime.Verify(verifyChecks) == nil {
 		return RunResult{Prefix: prefix}, nil
 	}
 
@@ -169,6 +174,9 @@ func (s *Service) runSourceInstall(ctx context.Context, src *domain.SourceInstal
 
 	res := RunResult{SourceDir: sourceDir, Prefix: prefix}
 	env := buildStepEnv(src.Env, sctx.Vars, lookup)
+	if sctx.DestDir != "" {
+		env = append(env, "DESTDIR="+sctx.DestDir, "FORGE_DESTDIR="+sctx.DestDir)
+	}
 
 	if len(src.Before) > 0 {
 		if _, err := s.Run(ctx, RunRequest{Ops: src.Before, Dir: sourceDir, Env: env, Context: sctx}); err != nil {
@@ -196,6 +204,7 @@ func (s *Service) runSourceInstall(ctx context.Context, src *domain.SourceInstal
 
 	if err := s.compiler.Install(ctx, domain.InstallRequest{
 		BuildDir: compRes.BuildDir,
+		DestDir:  sctx.DestDir,
 		Spec:     buildSpec,
 		Env:      env,
 		Verbose:  sctx.Verbose,
@@ -217,12 +226,12 @@ func (s *Service) runSourceInstall(ctx context.Context, src *domain.SourceInstal
 	return res, nil
 }
 
-func (s *Service) runBinaryInstall(ctx context.Context, bin *domain.BinaryInstall, lookup interpolation.Lookup) error {
+func (s *Service) runBinaryInstall(ctx context.Context, bin *domain.BinaryInstall, sctx domain.StepContext, lookup interpolation.Lookup) error {
 	if bin.URL == "" {
 		return fmt.Errorf("binary install has no url")
 	}
 	// Idempotency: if all copy targets already exist on disk, skip download.
-	if len(bin.Copy) > 0 {
+	if sctx.DestDir == "" && len(bin.Copy) > 0 {
 		checks := make([]domain.VerifyCheck, len(bin.Copy))
 		for i, c := range bin.Copy {
 			checks[i] = domain.VerifyCheck{File: interpolation.Replace(c.To, lookup)}
@@ -240,6 +249,9 @@ func (s *Service) runBinaryInstall(ctx context.Context, bin *domain.BinaryInstal
 	for _, c := range bin.Copy {
 		from := interpolation.Replace(c.From, lookup)
 		dst := interpolation.Replace(c.To, lookup)
+		if sctx.DestDir != "" && filepath.IsAbs(dst) {
+			dst = filepath.Join(sctx.DestDir, dst)
+		}
 		var mode os.FileMode
 		if c.Mode != "" {
 			parsed, err := strconv.ParseUint(c.Mode, 8, 32)
@@ -260,8 +272,27 @@ func makeLookup(sctx domain.StepContext) interpolation.Lookup {
 		if v, ok := sctx.Vars[name]; ok {
 			return v, true
 		}
+		if sctx.DestDir != "" && (name == "DESTDIR" || name == "FORGE_DESTDIR") {
+			return sctx.DestDir, true
+		}
 		return stepField(name, sctx)
 	}
+}
+
+func stageVerifyChecks(checks []domain.VerifyCheck, destDir string) []domain.VerifyCheck {
+	if destDir == "" {
+		return checks
+	}
+	out := make([]domain.VerifyCheck, len(checks))
+	cleanDest := filepath.Clean(destDir)
+	for i, c := range checks {
+		f := c.File
+		if filepath.IsAbs(f) && f != cleanDest && !strings.HasPrefix(f, cleanDest+string(filepath.Separator)) {
+			f = filepath.Join(cleanDest, f)
+		}
+		out[i] = domain.VerifyCheck{File: f}
+	}
+	return out
 }
 
 func stepField(name string, sctx domain.StepContext) (string, bool) {

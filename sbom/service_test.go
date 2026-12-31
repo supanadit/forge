@@ -62,7 +62,7 @@ func TestGenerate_PackagesSourceAndBinaryWithAutoLicense(t *testing.T) {
 	}
 
 	writer := &recordingWriter{}
-	svc := NewService(stubReader{m: m}, writer)
+	svc := NewService(stubReader{m: m}, writer, nil)
 	doc, err := svc.GenerateFromManifest(context.Background(), domain.SBOMInput{
 		Manifest:   m,
 		Vars:       m.Vars,
@@ -96,7 +96,7 @@ func TestMatchLicenseText_ISCAndToolVersion(t *testing.T) {
 	t.Cleanup(func() { ToolVersion = orig })
 
 	m := domain.Manifest{Project: domain.Project{Name: "demo"}}
-	svc := NewService(stubReader{m: m}, &recordingWriter{})
+	svc := NewService(stubReader{m: m}, &recordingWriter{}, nil)
 	doc, err := svc.GenerateFromManifest(context.Background(), domain.SBOMInput{
 		Manifest: m,
 		Vars:     map[string]string{},
@@ -104,4 +104,63 @@ func TestMatchLicenseText_ISCAndToolVersion(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "1.1.1", doc.ToolVersion)
+}
+
+type stubReceiptReader struct{ recs []domain.PackageReceipt }
+
+func (s stubReceiptReader) ReadReceipts(string) ([]domain.PackageReceipt, error) {
+	return s.recs, nil
+}
+
+func TestGenerate_FromReceiptsOnlyWithDependencies(t *testing.T) {
+	rr := stubReceiptReader{
+		recs: []domain.PackageReceipt{
+			{
+				Name:     "openssl",
+				Version:  "3.0.22",
+				Arch:     "amd64",
+				ABI:      "v1",
+				License:  "Apache-2.0",
+				Origin:   "forge-source",
+				PURL:     "pkg:github/openssl/openssl@3.0.22",
+				MinGLIBC: "2.34",
+			},
+			{
+				Name:     "libevent",
+				Version:  "2.1.12",
+				Arch:     "amd64",
+				ABI:      "v1",
+				License:  "BSD-3-Clause",
+				Origin:   "forge-source",
+				PURL:     "pkg:github/libevent/libevent@2.1.12",
+				Deps:     []string{"openssl@3.0.22"},
+				MinGLIBC: "2.36",
+			},
+		},
+	}
+
+	writer := &recordingWriter{}
+	svc := NewService(nil, writer, rr)
+	doc, err := svc.Generate(context.Background(), "", domain.SBOMOptions{
+		OutputPath: "sbom.cdx.json",
+		ReceiptDir: "/var/lib/forge/installed",
+	})
+	require.NoError(t, err)
+	require.Len(t, doc.Components, 2)
+
+	byName := map[string]domain.SBOMComponent{}
+	for _, c := range doc.Components {
+		byName[c.Name] = c
+	}
+	assert.Equal(t, "3.0.22", byName["openssl"].Version)
+	assert.Equal(t, "2.34", byName["openssl"].Properties["forge:min_glibc"])
+	assert.Equal(t, []string{"BSD-3-Clause"}, byName["libevent"].Licenses)
+
+	var libeventDeps []string
+	for _, d := range doc.Dependencies {
+		if d.Ref == "forge:pkg:libevent@2.1.12" {
+			libeventDeps = d.DependsOn
+		}
+	}
+	assert.Equal(t, []string{"forge:pkg:openssl@3.0.22"}, libeventDeps)
 }

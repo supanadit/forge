@@ -47,6 +47,7 @@ func (h *BuildHandler) buildCmd() *cobra.Command {
 	cmd.Flags().String("pkg-manager", "", "Override OS package manager detection (apt, dnf, yum, apk)")
 	cmd.Flags().String("sbom", "", "Write a CycloneDX 1.5 JSON SBOM to path (or '-' for stdout)")
 	cmd.Flags().Bool("slim", false, "Slim image after build (clear fetch cache, strip ELF debug symbols, prune docs/static libs)")
+	cmd.Flags().String("destdir", "", "Stage installations under DESTDIR instead of root")
 	return cmd
 }
 
@@ -62,6 +63,7 @@ func (h *BuildHandler) run(cmd *cobra.Command, args []string) error {
 	pkgManager, _ := cmd.Flags().GetString("pkg-manager")
 	sbomPath, _ := cmd.Flags().GetString("sbom")
 	slim, _ := cmd.Flags().GetBool("slim")
+	destDir, _ := cmd.Flags().GetString("destdir")
 
 	opts := domain.BuildOptions{
 		Parallel:     parallel,
@@ -74,6 +76,7 @@ func (h *BuildHandler) run(cmd *cobra.Command, args []string) error {
 		PkgManager:   pkgManager,
 		SBOMPath:     sbomPath,
 		Slim:         slim,
+		DestDir:      destDir,
 	}
 
 	out := cmd.OutOrStdout()

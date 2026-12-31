@@ -199,6 +199,7 @@ func (s *Service) runOne(ctx context.Context, name string, st *runState) domain.
 		CacheDir:   st.opts.CacheDir,
 		NoCache:    st.opts.NoCache,
 		PkgManager: st.opts.PkgManager,
+		DestDir:    st.opts.DestDir,
 	}
 	res, err := s.executor.Execute(ctx, step, sctx)
 	if err != nil {

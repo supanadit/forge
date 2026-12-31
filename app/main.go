@@ -22,6 +22,7 @@ import (
 	"github.com/supanadit/forge/internal/repository/posix"
 	"github.com/supanadit/forge/manifest"
 	"github.com/supanadit/forge/operation"
+	"github.com/supanadit/forge/pack"
 	"github.com/supanadit/forge/packages"
 	"github.com/supanadit/forge/pkg/packaging"
 	"github.com/supanadit/forge/sbom"
@@ -63,7 +64,10 @@ func main() {
 			fx.Annotate(disk.NewManifestRepository, fx.As(new(manifest.ManifestRepository))),
 			fx.Annotate(disk.NewFetchRepository, fx.As(new(fetch.FetchRepository))),
 			fx.Annotate(disk.NewCompileRepository, fx.As(new(compile.CompileRepository))),
-			fx.Annotate(disk.NewSBOMRepository, fx.As(new(sbom.SBOMWriter))),
+			disk.NewSBOMRepository,
+			fx.Annotate(func(r *disk.SBOMRepository) sbom.SBOMWriter { return r }),
+			fx.Annotate(func(r *disk.SBOMRepository) sbom.ReceiptReader { return r }),
+			fx.Annotate(disk.NewPackRepository, fx.As(new(pack.PackWriter))),
 			fx.Annotate(posix.NewOperationRunner, fx.As(new(operation.Runtime))),
 			fx.Annotate(packaging.NewChecker, fx.As(new(cache.PackageChecker))),
 			fx.Annotate(func() (cache.CacheStore, error) { return disk.NewCacheStore(cacheDir) }),
@@ -90,10 +94,14 @@ func main() {
 			fx.Annotate(func(s *manifest.Service) build.ManifestSource { return s }),
 			fx.Annotate(func(s *manifest.Service) validate.ManifestReader { return s }),
 			fx.Annotate(func(s *manifest.Service) sbom.SBOMManifestReader { return s }),
+			fx.Annotate(func(s *manifest.Service) pack.PackManifestReader { return s }),
 			sbom.NewService,
 			fx.Annotate(func(s *sbom.Service) build.SBOMGenerator { return s }),
 			fx.Annotate(func(s *sbom.Service) cli.SBOMService { return s }),
-			fx.Annotate(build.NewService, fx.As(new(cli.BuildService))),
+			build.NewService,
+			fx.Annotate(func(s *build.Service) cli.BuildService { return s }),
+			fx.Annotate(func(s *build.Service) pack.PackBuilder { return s }),
+			fx.Annotate(pack.NewService, fx.As(new(cli.PackService))),
 			fx.Annotate(validate.NewService, fx.As(new(cli.ValidateService))),
 			fx.Annotate(func(svc *cache.Service) cli.CacheCleaner { return svc }),
 		),
@@ -104,6 +112,7 @@ func main() {
 			cli.NewValidateHandler,
 			cli.NewCacheHandler,
 			cli.NewSBOMHandler,
+			cli.NewPackHandler,
 		),
 	)
 
