@@ -24,10 +24,12 @@ import (
 
 	"github.com/supanadit/forge/domain"
 	"github.com/supanadit/forge/internal/repository"
+	"github.com/supanadit/forge/pkg/abi"
 )
 
 const (
 	receiptRelDir = "var/lib/forge/installed"
+	abiRelPath    = "var/lib/forge/abi.json"
 
 	mediaOCIIndex     = "application/vnd.oci.image.index.v1+json"
 	mediaOCIManifest  = "application/vnd.oci.image.manifest.v1+json"
@@ -55,8 +57,9 @@ func NewPackagesRepository() *PackagesRepository {
 }
 
 // Install resolves specs (including transitive receipt deps), skips packages
-// already installed at matching version/ABI, verifies layer digests, unpacks
-// layers into root, and enforces ABI compatibility.
+// already installed at matching version/revision/ABI, detects version conflicts,
+// verifies layer digests, unpacks layers into root, and enforces libc/ABI/symbol
+// compatibility guardrails.
 func (r *PackagesRepository) Install(ctx context.Context, req domain.OCIInstallRequest) ([]string, error) {
 	if len(req.Specs) == 0 {
 		return nil, nil
@@ -70,7 +73,17 @@ func (r *PackagesRepository) Install(ctx context.Context, req domain.OCIInstallR
 		arch = runtime.GOARCH
 	}
 
-	visited := map[string]bool{}
+	installedByName := loadReceipts(root)
+	profile, hasProfile := loadABIProfile(root, req.Registry)
+	if hasProfile && profile.Arch == "" {
+		profile.Arch = arch
+	}
+	compatMode := req.Registry.Compat
+	if compatMode == "" {
+		compatMode = abi.ModeStrict
+	}
+
+	resolved := map[string]packageRef{}
 	var installed []string
 	queue := append([]string(nil), req.Specs...)
 
@@ -82,17 +95,28 @@ func (r *PackagesRepository) Install(ctx context.Context, req domain.OCIInstallR
 		if err != nil {
 			return installed, err
 		}
-		key := ref.host + "/" + ref.repo + ":" + ref.tag
-		if visited[key] {
+		name := ref.packageName()
+		resolveKey := name
+		if isDevTag(ref.tag) {
+			resolveKey = name + "-dev"
+		}
+		if prev, seen := resolved[resolveKey]; seen {
+			if prev.host != ref.host || prev.repo != ref.repo || prev.tag != ref.tag {
+				return installed, fmt.Errorf("version conflict for %s: %s vs %s", resolveKey, prev.tag, ref.tag)
+			}
 			continue
 		}
-		visited[key] = true
+		resolved[resolveKey] = ref
 
-		// Check local receipt idempotency when spec names a known package.
-		if name := ref.packageName(); name != "" {
-			if rec, ok := readReceipt(root, name); ok {
-				verMatch := ref.tagMatchesVersion(rec.Version)
+		// Check local receipt idempotency using the single-pass receipt index.
+		if name != "" {
+			if rec, ok := installedByName[name]; ok && !isDevTag(ref.tag) {
+				verMatch := ref.tagMatchesReceipt(rec)
 				abiMatch := req.Registry.ABI == "" || rec.ABI == "" || rec.ABI == req.Registry.ABI
+				if hasProfile {
+					rep := abi.Check(profile, []abi.Package{repository.ToABIPackage(rec)}, compatMode)
+					abiMatch = rep.OK()
+				}
 				if verMatch && abiMatch {
 					installed = append(installed, rec.Name)
 					for _, dep := range rec.Deps {
@@ -108,16 +132,30 @@ func (r *PackagesRepository) Install(ctx context.Context, req domain.OCIInstallR
 		if req.Verbose {
 			fmt.Printf("  ↓ oci pull %s/%s:%s (%s)\n", ref.host, ref.repo, ref.tag, arch)
 		}
-		before := snapshotReceipts(root)
-		if err := r.pullAndExtract(ctx, ref, arch, root); err != nil {
+		newReceiptPaths, err := r.pullAndExtract(ctx, ref, arch, root)
+		if err != nil {
 			return installed, fmt.Errorf("oci install %s: %w", spec, err)
 		}
-		newRecs := diffReceipts(root, before)
-		for _, rec := range newRecs {
-			if req.Registry.ABI != "" && rec.ABI != "" && rec.ABI != req.Registry.ABI {
+		for _, recPath := range newReceiptPaths {
+			raw, err := os.ReadFile(recPath)
+			if err != nil {
+				continue
+			}
+			rec, err := repository.DecodeReceipt(raw)
+			if err != nil || rec.Name == "" {
+				continue
+			}
+			if hasProfile {
+				rep := abi.Check(profile, []abi.Package{repository.ToABIPackage(rec)}, compatMode)
+				if !rep.OK() {
+					_ = r.Remove(ctx, []string{rec.Name}, root, req.Verbose)
+					return installed, fmt.Errorf("package %s@%s incompatible with registry ABI %q: %s", rec.Name, rec.Version, profile.ABI, rep.Issues[0].String())
+				}
+			} else if req.Registry.ABI != "" && rec.ABI != "" && rec.ABI != req.Registry.ABI {
 				_ = r.Remove(ctx, []string{rec.Name}, root, req.Verbose)
 				return installed, fmt.Errorf("package %s@%s has ABI %q, incompatible with registry ABI %q", rec.Name, rec.Version, rec.ABI, req.Registry.ABI)
 			}
+			installedByName[rec.Name] = rec
 			installed = append(installed, rec.Name)
 			for _, dep := range rec.Deps {
 				if dep != "" {
@@ -227,11 +265,18 @@ func (p packageRef) packageName() string {
 	return p.repo[idx+1:]
 }
 
-func (p packageRef) tagMatchesVersion(ver string) bool {
-	if ver == "" {
+func (p packageRef) tagMatchesReceipt(rec domain.PackageReceipt) bool {
+	if rec.Version == "" {
 		return false
 	}
-	return p.tag == ver || strings.HasPrefix(p.tag, ver+"-")
+	if rec.Revision != "" {
+		return p.tag == rec.Version+"-"+rec.Revision
+	}
+	return p.tag == rec.Version || strings.HasPrefix(p.tag, rec.Version+"-")
+}
+
+func isDevTag(tag string) bool {
+	return strings.Contains(tag, "-dev-") || strings.HasSuffix(tag, "-dev")
 }
 
 func parsePackageRef(spec, registryURL string) (packageRef, error) {
@@ -329,16 +374,16 @@ type ociManifest struct {
 	} `json:"layers"`
 }
 
-func (r *PackagesRepository) pullAndExtract(ctx context.Context, ref packageRef, arch, root string) error {
+func (r *PackagesRepository) pullAndExtract(ctx context.Context, ref packageRef, arch, root string) ([]string, error) {
 	manifestURL := fmt.Sprintf("%s://%s/v2/%s/manifests/%s", ref.scheme, ref.host, ref.repo, ref.tag)
 	body, err := r.getWithAuth(ctx, ref, manifestURL, acceptManifestHdr)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer body.Close()
 	data, err := io.ReadAll(body)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	var idx ociIndex
@@ -351,41 +396,43 @@ func (r *PackagesRepository) pullAndExtract(ctx context.Context, ref packageRef,
 			}
 		}
 		if digest == "" {
-			return fmt.Errorf("no linux/%s manifest found in index", arch)
+			return nil, fmt.Errorf("no linux/%s manifest found in index", arch)
 		}
 		platURL := fmt.Sprintf("%s://%s/v2/%s/manifests/%s", ref.scheme, ref.host, ref.repo, digest)
 		pb, err := r.getWithAuth(ctx, ref, platURL, acceptManifestHdr)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		defer pb.Close()
 		data, err = io.ReadAll(pb)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 
 	var m ociManifest
 	if err := json.Unmarshal(data, &m); err != nil {
-		return fmt.Errorf("parse manifest: %w", err)
+		return nil, fmt.Errorf("parse manifest: %w", err)
 	}
 	if len(m.Layers) == 0 {
-		return fmt.Errorf("manifest has no layers")
+		return nil, fmt.Errorf("manifest has no layers")
 	}
 
+	var receiptPaths []string
 	for _, layer := range m.Layers {
 		blobURL := fmt.Sprintf("%s://%s/v2/%s/blobs/%s", ref.scheme, ref.host, ref.repo, layer.Digest)
 		lb, err := r.getWithAuth(ctx, ref, blobURL, "*/*")
 		if err != nil {
-			return err
+			return nil, err
 		}
-		err = extractLayerStream(lb, layer.Digest, root)
+		layerReceipts, err := extractLayerStream(lb, layer.Digest, root)
 		_ = lb.Close()
 		if err != nil {
-			return fmt.Errorf("layer %s: %w", layer.Digest, err)
+			return nil, fmt.Errorf("layer %s: %w", layer.Digest, err)
 		}
+		receiptPaths = append(receiptPaths, layerReceipts...)
 	}
-	return nil
+	return receiptPaths, nil
 }
 
 func (r *PackagesRepository) getWithAuth(ctx context.Context, ref packageRef, targetURL, accept string) (io.ReadCloser, error) {
@@ -504,7 +551,7 @@ func (r *PackagesRepository) fetchBearerToken(ctx context.Context, header string
 	return payload.AccessToken, nil
 }
 
-func extractLayerStream(body io.Reader, expectedDigest, root string) error {
+func extractLayerStream(body io.Reader, expectedDigest, root string) ([]string, error) {
 	h := sha256.New()
 	tee := io.TeeReader(body, h)
 	br := bufio.NewReader(tee)
@@ -514,12 +561,13 @@ func extractLayerStream(body io.Reader, expectedDigest, root string) error {
 	if magic, err := br.Peek(2); err == nil && len(magic) == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
 		gz, err = gzip.NewReader(br)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		defer gz.Close()
 		tarReader = gz
 	}
 
+	var receiptPaths []string
 	tr := tar.NewReader(tarReader)
 	for {
 		hdr, err := tr.Next()
@@ -527,51 +575,55 @@ func extractLayerStream(body io.Reader, expectedDigest, root string) error {
 			break
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
 		dest, err := safeJoinRoot(root, hdr.Name)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		switch hdr.Typeflag {
 		case tar.TypeDir:
 			if err := os.MkdirAll(dest, os.FileMode(hdr.Mode).Perm()); err != nil {
-				return err
+				return nil, err
 			}
 		case tar.TypeReg, tar.TypeRegA:
 			if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-				return err
+				return nil, err
 			}
 			f, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(hdr.Mode).Perm())
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if _, err := io.Copy(f, tr); err != nil {
 				_ = f.Close()
-				return err
+				return nil, err
 			}
 			if err := f.Close(); err != nil {
-				return err
+				return nil, err
+			}
+			cleanName := strings.TrimPrefix(filepath.ToSlash(filepath.Clean("/"+strings.TrimPrefix(hdr.Name, "./"))), "/")
+			if strings.HasPrefix(cleanName, receiptRelDir+"/") && strings.HasSuffix(cleanName, ".json") {
+				receiptPaths = append(receiptPaths, dest)
 			}
 		case tar.TypeSymlink:
 			if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-				return err
+				return nil, err
 			}
 			_ = os.Remove(dest)
 			if err := os.Symlink(hdr.Linkname, dest); err != nil {
-				return err
+				return nil, err
 			}
 		case tar.TypeLink:
 			target, err := safeJoinRoot(root, hdr.Linkname)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-				return err
+				return nil, err
 			}
 			_ = os.Remove(dest)
 			if err := os.Link(target, dest); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
@@ -582,10 +634,10 @@ func extractLayerStream(body io.Reader, expectedDigest, root string) error {
 		want := strings.TrimPrefix(expectedDigest, "sha256:")
 		got := hex.EncodeToString(h.Sum(nil))
 		if !strings.EqualFold(got, want) {
-			return fmt.Errorf("digest mismatch: got sha256:%s, want %s", got, expectedDigest)
+			return nil, fmt.Errorf("digest mismatch: got sha256:%s, want %s", got, expectedDigest)
 		}
 	}
-	return nil
+	return receiptPaths, nil
 }
 
 func safeJoinRoot(root, name string) (string, error) {
@@ -598,39 +650,8 @@ func safeJoinRoot(root, name string) (string, error) {
 	return dest, nil
 }
 
-func readReceipt(root, name string) (domain.PackageReceipt, bool) {
-	raw, err := os.ReadFile(filepath.Join(root, receiptRelDir, name+".json"))
-	if err != nil {
-		return domain.PackageReceipt{}, false
-	}
-	rec, err := repository.DecodeReceipt(raw)
-	if err != nil || rec.Name == "" {
-		return domain.PackageReceipt{}, false
-	}
-	return rec, true
-}
-
-func snapshotReceipts(root string) map[string]string {
-	snap := map[string]string{}
-	dir := filepath.Join(root, receiptRelDir)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return snap
-	}
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-			continue
-		}
-		if raw, err := os.ReadFile(filepath.Join(dir, e.Name())); err == nil {
-			sum := sha256.Sum256(raw)
-			snap[e.Name()] = hex.EncodeToString(sum[:])
-		}
-	}
-	return snap
-}
-
-func diffReceipts(root string, before map[string]string) []domain.PackageReceipt {
-	var out []domain.PackageReceipt
+func loadReceipts(root string) map[string]domain.PackageReceipt {
+	out := map[string]domain.PackageReceipt{}
 	dir := filepath.Join(root, receiptRelDir)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -644,13 +665,25 @@ func diffReceipts(root string, before map[string]string) []domain.PackageReceipt
 		if err != nil {
 			continue
 		}
-		sum := sha256.Sum256(raw)
-		if prev, ok := before[e.Name()]; ok && prev == hex.EncodeToString(sum[:]) {
-			continue
-		}
 		if rec, err := repository.DecodeReceipt(raw); err == nil && rec.Name != "" {
-			out = append(out, rec)
+			out[rec.Name] = rec
 		}
 	}
 	return out
+}
+
+func loadABIProfile(root string, reg domain.Registry) (abi.Profile, bool) {
+	path := reg.ABIFile
+	if path == "" {
+		path = filepath.Join(root, abiRelPath)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return abi.Profile{}, false
+	}
+	prof, err := repository.DecodeABIProfile(raw)
+	if err != nil {
+		return abi.Profile{}, false
+	}
+	return repository.ToABIProfile(prof), true
 }

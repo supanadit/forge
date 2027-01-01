@@ -3,7 +3,6 @@ package disk
 import (
 	"context"
 	"crypto/sha256"
-	"debug/elf"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -16,6 +15,7 @@ import (
 
 	"github.com/supanadit/forge/domain"
 	"github.com/supanadit/forge/internal/repository"
+	"github.com/supanadit/forge/pkg/abi"
 	"github.com/supanadit/forge/pkg/process"
 	"github.com/supanadit/forge/pkg/version"
 )
@@ -84,15 +84,23 @@ func (r *PackRepository) WritePackage(ctx context.Context, req domain.PackWriteR
 
 	stripELFDir(ctx, runtimeDir)
 
-	needed, minGLIBC, runtimeFiles, err := inspectAndHashTree(runtimeDir)
+	rtMeta, err := inspectAndHashTree(runtimeDir)
 	if err != nil {
 		return domain.PackResult{}, err
 	}
 
 	rtReceipt := req.Receipt
-	rtReceipt.Needed = needed
-	rtReceipt.MinGLIBC = minGLIBC
-	rtReceipt.Files = runtimeFiles
+	rtReceipt.Needed = rtMeta.needed
+	rtReceipt.Provides = rtMeta.provides
+	rtReceipt.Libc = rtMeta.libc
+	rtReceipt.MinGLIBC = rtMeta.minGLIBC
+	rtReceipt.MinGLIBCBinary = rtMeta.minGLIBCBinary
+	rtReceipt.MinGLIBCXX = rtMeta.minGLIBCXX
+	rtReceipt.MinCXXABI = rtMeta.minCXXABI
+	rtReceipt.Files = rtMeta.files
+	if rtReceipt.Arch == "" && rtMeta.arch != "" {
+		rtReceipt.Arch = rtMeta.arch
+	}
 	if err := writeReceiptFile(runtimeDir, rtReceipt); err != nil {
 		return domain.PackResult{}, err
 	}
@@ -105,14 +113,21 @@ func (r *PackRepository) WritePackage(ctx context.Context, req domain.PackWriteR
 	}
 
 	if hasDev {
-		_, _, devFiles, err := inspectAndHashTree(devDir)
+		devMeta, err := inspectAndHashTree(devDir)
 		if err != nil {
 			return domain.PackResult{}, err
 		}
 		devReceipt := req.Receipt
 		devReceipt.Name = req.Receipt.Name + "-dev"
 		devReceipt.Deps = append([]string{fmt.Sprintf("%s@%s", req.Receipt.Name, req.Receipt.Version)}, req.Receipt.Deps...)
-		devReceipt.Files = devFiles
+		devReceipt.Needed = devMeta.needed
+		devReceipt.Provides = devMeta.provides
+		devReceipt.Libc = devMeta.libc
+		devReceipt.MinGLIBC = devMeta.minGLIBC
+		devReceipt.MinGLIBCBinary = devMeta.minGLIBCBinary
+		devReceipt.MinGLIBCXX = devMeta.minGLIBCXX
+		devReceipt.MinCXXABI = devMeta.minCXXABI
+		devReceipt.Files = devMeta.files
 		if err := writeReceiptFile(devDir, devReceipt); err != nil {
 			return domain.PackResult{}, err
 		}
@@ -208,9 +223,23 @@ func isELFFile(path string) bool {
 	return n == 4 && magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F'
 }
 
-func inspectAndHashTree(root string) (needed []string, minGLIBC string, files []domain.ReceiptFile, err error) {
-	seenNeeded := map[string]bool{}
-	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+type treeMeta struct {
+	arch           string
+	libc           string
+	needed         []string
+	provides       []string
+	minGLIBC       string
+	minGLIBCBinary string
+	minGLIBCXX     string
+	minCXXABI      string
+	files          []domain.ReceiptFile
+}
+
+func inspectAndHashTree(root string) (treeMeta, error) {
+	var meta treeMeta
+	seenNeeded := map[string]struct{}{}
+	seenProvides := map[string]struct{}{}
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil || d.IsDir() {
 			return walkErr
 		}
@@ -220,57 +249,56 @@ func inspectAndHashTree(root string) (needed []string, minGLIBC string, files []
 		}
 		absPath := "/" + filepath.ToSlash(rel)
 		if d.Type()&fs.ModeSymlink != 0 {
-			files = append(files, domain.ReceiptFile{Path: absPath})
+			meta.files = append(meta.files, domain.ReceiptFile{Path: absPath})
 			return nil
 		}
 		digest, err := sha256File(p)
 		if err != nil {
 			return err
 		}
-		files = append(files, domain.ReceiptFile{Path: absPath, SHA256: digest})
+		meta.files = append(meta.files, domain.ReceiptFile{Path: absPath, SHA256: digest})
 
-		if isELFFile(p) {
-			elfNeeded, elfGLIBC := inspectELF(p)
-			for _, lib := range elfNeeded {
-				if !seenNeeded[lib] {
-					seenNeeded[lib] = true
-					needed = append(needed, lib)
-				}
+		if !isELFFile(p) {
+			return nil
+		}
+		info, err := abi.DetectELF(p)
+		if err != nil {
+			return nil
+		}
+		if meta.arch == "" && info.Arch != "" {
+			meta.arch = info.Arch
+		}
+		meta.libc = abi.MergeLibc(meta.libc, info.Libc)
+		for _, lib := range info.Needed {
+			if _, ok := seenNeeded[lib]; !ok {
+				seenNeeded[lib] = struct{}{}
+				meta.needed = append(meta.needed, lib)
 			}
-			if elfGLIBC != "" && (minGLIBC == "" || version.Compare(elfGLIBC, minGLIBC) > 0) {
-				minGLIBC = elfGLIBC
+		}
+		for _, soname := range info.Provides {
+			if _, ok := seenProvides[soname]; !ok {
+				seenProvides[soname] = struct{}{}
+				meta.provides = append(meta.provides, soname)
 			}
+		}
+		if info.MinGLIBC != "" && (meta.minGLIBC == "" || version.Compare(info.MinGLIBC, meta.minGLIBC) > 0) {
+			meta.minGLIBC = info.MinGLIBC
+			meta.minGLIBCBinary = absPath
+		}
+		if info.MinGLIBCXX != "" && (meta.minGLIBCXX == "" || version.Compare(info.MinGLIBCXX, meta.minGLIBCXX) > 0) {
+			meta.minGLIBCXX = info.MinGLIBCXX
+		}
+		if info.MinCXXABI != "" && (meta.minCXXABI == "" || version.Compare(info.MinCXXABI, meta.minCXXABI) > 0) {
+			meta.minCXXABI = info.MinCXXABI
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, "", nil, err
+		return treeMeta{}, err
 	}
-	slices.Sort(needed)
-	return needed, minGLIBC, files, nil
-}
-
-func inspectELF(path string) (needed []string, maxGLIBC string) {
-	f, err := elf.Open(path)
-	if err != nil {
-		return nil, ""
-	}
-	defer f.Close()
-
-	if libs, err := f.ImportedLibraries(); err == nil {
-		needed = libs
-	}
-	if syms, err := f.DynamicSymbols(); err == nil {
-		for _, sym := range syms {
-			if strings.HasPrefix(sym.Version, "GLIBC_") {
-				v := strings.TrimPrefix(sym.Version, "GLIBC_")
-				if maxGLIBC == "" || version.Compare(v, maxGLIBC) > 0 {
-					maxGLIBC = v
-				}
-			}
-		}
-	}
-	return needed, maxGLIBC
+	slices.Sort(meta.needed)
+	slices.Sort(meta.provides)
+	return meta, nil
 }
 
 func sha256File(path string) (string, error) {

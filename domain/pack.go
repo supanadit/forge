@@ -26,19 +26,26 @@ type ReceiptFile struct {
 // PackageReceipt is the machine-readable receipt written to
 // /var/lib/forge/installed/<name>.json and read back by `forge sbom`.
 type PackageReceipt struct {
-	Name      string
-	Version   string
-	Arch      string
-	ABI       string
-	License   string
-	Origin    string
-	PURL      string
-	SourceURL string
-	SHA256    string
-	Deps      []string
-	Needed    []string
-	MinGLIBC  string
-	Files     []ReceiptFile
+	Name           string
+	Version        string
+	Revision       string
+	Arch           string
+	ABI            string
+	Libc           string
+	License        string
+	Origin         string
+	Compiler       string
+	PURL           string
+	SourceURL      string
+	SHA256         string
+	Deps           []string
+	Needed         []string
+	Provides       []string
+	MinGLIBC       string
+	MinGLIBCBinary string
+	MinGLIBCXX     string
+	MinCXXABI      string
+	Files          []ReceiptFile
 }
 
 // PackWriteRequest passes a staged DESTDIR tree and resolved metadata to the

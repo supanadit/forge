@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/supanadit/forge/domain"
+	"github.com/supanadit/forge/pkg/abi"
 )
 
 func TestPackRepository_SplitRuntimeDevAndReadReceipts(t *testing.T) {
@@ -90,5 +91,8 @@ func TestInspectELF_RealBinary(t *testing.T) {
 	exe, err := os.Executable()
 	require.NoError(t, err)
 	assert.True(t, isELFFile(exe))
-	_, _ = inspectELF(exe)
+	info, err := abi.DetectELF(exe)
+	require.NoError(t, err)
+	assert.NotEmpty(t, info.Arch)
+	assert.NotEmpty(t, info.Libc)
 }

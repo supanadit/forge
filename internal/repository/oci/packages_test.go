@@ -234,3 +234,53 @@ func TestParsePackageRef(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, packageRef{scheme: "https", host: "ghcr.io", repo: "supanadit/containers/base", tag: "v1-r1"}, full)
 }
+
+func TestPackagesRepository_EnforcesABIProfileAndConflicts(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "var/lib/forge"), 0o755))
+	abiJSON := `{"abi":"glibc228","arch":"amd64","libc":"glibc","libc_version":"2.28"}`
+	require.NoError(t, os.WriteFile(filepath.Join(root, "var/lib/forge/abi.json"), []byte(abiJSON), 0o644))
+
+	muslRec, _ := repository.EncodeReceipt(domain.PackageReceipt{
+		Name: "mtool", Version: "1.0.0", Revision: "r1", Arch: "amd64", ABI: "musl12", Libc: "musl",
+		Files: []domain.ReceiptFile{{Path: "/opt/forge/bin/mtool"}},
+	})
+	mb, md := buildLayerTarGz(t, map[string][]byte{
+		"/opt/forge/bin/mtool":                []byte("m"),
+		"/var/lib/forge/installed/mtool.json": muslRec,
+	})
+	staticRec, _ := repository.EncodeReceipt(domain.PackageReceipt{
+		Name: "ztool", Version: "1.0.0", Revision: "r1", Arch: "amd64", Libc: "static",
+		Files: []domain.ReceiptFile{{Path: "/opt/forge/bin/ztool"}},
+	})
+	sb, sd := buildLayerTarGz(t, map[string][]byte{
+		"/opt/forge/bin/ztool":                []byte("z"),
+		"/var/lib/forge/installed/ztool.json": staticRec,
+	})
+	srv := newFakeRegistry(t, map[string]fakeImage{
+		"pkg/mtool:1.0.0-r1": {blob: mb, digest: md},
+		"pkg/ztool:1.0.0-r1": {blob: sb, digest: sd},
+	}, false)
+
+	repo := NewPackagesRepository()
+	_, err := repo.Install(context.Background(), domain.OCIInstallRequest{
+		Registry: domain.Registry{URL: srv.URL + "/pkg", ABI: "glibc228", Arch: "amd64", Root: root},
+		Specs:    []string{"mtool@1.0.0-r1"},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "libc_mismatch")
+
+	got, err := repo.Install(context.Background(), domain.OCIInstallRequest{
+		Registry: domain.Registry{URL: srv.URL + "/pkg", ABI: "glibc228", Arch: "amd64", Root: root},
+		Specs:    []string{"ztool@1.0.0-r1"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"ztool"}, got)
+
+	_, err = repo.Install(context.Background(), domain.OCIInstallRequest{
+		Registry: domain.Registry{URL: srv.URL + "/pkg", ABI: "glibc228", Arch: "amd64", Root: root},
+		Specs:    []string{"ztool@1.0.0-r1", "ztool@2.0.0-r1"},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "version conflict")
+}

@@ -19,10 +19,12 @@ type ManifestDTO struct {
 
 // RegistryDTO configures an OCI package registry.
 type RegistryDTO struct {
-	URL  string `toml:"url"`
-	ABI  string `toml:"abi"`
-	Arch string `toml:"arch"`
-	Root string `toml:"root"`
+	URL     string `toml:"url"`
+	ABI     string `toml:"abi"`
+	Arch    string `toml:"arch"`
+	Root    string `toml:"root"`
+	Compat  string `toml:"compat"`
+	ABIFile string `toml:"abi_file"`
 }
 
 // ProjectDTO holds project metadata.

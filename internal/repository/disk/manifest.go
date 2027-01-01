@@ -71,10 +71,12 @@ func resolveManifestFile(ctx context.Context, path string, visited map[string]bo
 			Slim:        dto.Project.Slim,
 		},
 		Registry: domain.Registry{
-			URL:  dto.Registry.URL,
-			ABI:  dto.Registry.ABI,
-			Arch: dto.Registry.Arch,
-			Root: dto.Registry.Root,
+			URL:     dto.Registry.URL,
+			ABI:     dto.Registry.ABI,
+			Arch:    dto.Registry.Arch,
+			Root:    dto.Registry.Root,
+			Compat:  dto.Registry.Compat,
+			ABIFile: dto.Registry.ABIFile,
 		},
 		Vars: dto.Vars,
 	}

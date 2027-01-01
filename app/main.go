@@ -14,6 +14,7 @@ import (
 
 	"github.com/supanadit/forge/build"
 	"github.com/supanadit/forge/cache"
+	"github.com/supanadit/forge/compat"
 	"github.com/supanadit/forge/compile"
 	"github.com/supanadit/forge/fetch"
 	"github.com/supanadit/forge/internal/cli"
@@ -66,8 +67,10 @@ func main() {
 			fx.Annotate(disk.NewFetchRepository, fx.As(new(fetch.FetchRepository))),
 			fx.Annotate(disk.NewCompileRepository, fx.As(new(compile.CompileRepository))),
 			disk.NewSBOMRepository,
+			fx.Annotate(disk.NewABIRepository, fx.As(new(compat.ABIProfileReader))),
 			fx.Annotate(func(r *disk.SBOMRepository) sbom.SBOMWriter { return r }),
 			fx.Annotate(func(r *disk.SBOMRepository) sbom.ReceiptReader { return r }),
+			fx.Annotate(func(r *disk.SBOMRepository) compat.InstalledReceiptReader { return r }),
 			fx.Annotate(disk.NewPackRepository, fx.As(new(pack.PackWriter))),
 			fx.Annotate(oci.NewPackagesRepository, fx.As(new(packages.OCIInstaller))),
 			fx.Annotate(posix.NewOperationRunner, fx.As(new(operation.Runtime))),
@@ -104,6 +107,7 @@ func main() {
 			fx.Annotate(func(s *build.Service) cli.BuildService { return s }),
 			fx.Annotate(func(s *build.Service) pack.PackBuilder { return s }),
 			fx.Annotate(pack.NewService, fx.As(new(cli.PackService))),
+			fx.Annotate(compat.NewService, fx.As(new(cli.CompatService))),
 			fx.Annotate(validate.NewService, fx.As(new(cli.ValidateService))),
 			fx.Annotate(func(svc *cache.Service) cli.CacheCleaner { return svc }),
 		),
@@ -116,6 +120,7 @@ func main() {
 			cli.NewCacheHandler,
 			cli.NewSBOMHandler,
 			cli.NewPackHandler,
+			cli.NewCompatHandler,
 		),
 	)
 

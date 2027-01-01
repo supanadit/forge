@@ -20,10 +20,12 @@ type Manifest struct {
 
 // Registry configures an OCI package registry used by `pkg` ops.
 type Registry struct {
-	URL  string
-	ABI  string
-	Arch string
-	Root string
+	URL     string
+	ABI     string
+	Arch    string
+	Root    string
+	Compat  string
+	ABIFile string
 }
 
 // Project describes the project being built.
