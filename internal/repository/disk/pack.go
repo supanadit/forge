@@ -150,12 +150,24 @@ func isPrunedDocPath(relSlash string) bool {
 
 func isDevPath(relSlash string, mode fs.FileMode) bool {
 	parts := strings.Split(relSlash, "/")
-	for _, seg := range parts[:len(parts)-1] {
+	for i, seg := range parts[:len(parts)-1] {
 		switch seg {
-		case "include", "pkgconfig", "cmake", "aclocal":
+		case "include", "pkgconfig":
 			return true
+		case "cmake":
+			// CMake package configs live in lib/cmake or share/cmake, and only
+			// those are development files. Matching any directory merely named
+			// "cmake" stripped runtime payload from tools: meson's
+			// mesonbuild/cmake package is imported at runtime, so dropping it
+			// broke every consumer with ModuleNotFoundError: mesonbuild.cmake.
+			if i > 0 && (parts[i-1] == "lib" || parts[i-1] == "share") {
+				return true
+			}
 		}
 	}
+	// "aclocal" is deliberately absent: distributions ship aclocal macro
+	// directories (e.g. /usr/share/aclocal/libtool.m4) in the runtime package
+	// because autoreconf needs them, and a tool that loses them cannot work.
 	base := parts[len(parts)-1]
 	if strings.HasSuffix(base, ".a") || strings.HasSuffix(base, ".la") || strings.HasSuffix(base, ".pc") {
 		return true

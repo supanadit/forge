@@ -2,6 +2,7 @@ package disk
 
 import (
 	"context"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -84,6 +85,41 @@ func TestPackRepository_SplitRuntimeDevAndReadReceipts(t *testing.T) {
 	assert.Equal(t, "1.0.0", recs[0].Version)
 	assert.Equal(t, "MIT", recs[0].License)
 	assert.Len(t, recs[0].Files, 2)
+}
+
+func TestIsDevPath(t *testing.T) {
+	const regular = fs.FileMode(0o644)
+
+	tests := []struct {
+		name string
+		path string
+		mode fs.FileMode
+		want bool
+	}{
+		{"header", "opt/forge/include/demo.h", regular, true},
+		{"pkgconfig", "opt/forge/lib/pkgconfig/demo.pc", regular, true},
+		{"cmake config under lib", "opt/forge/lib/cmake/Demo/DemoConfig.cmake", regular, true},
+		{"cmake modules under share", "opt/forge/share/cmake/Modules/Foo.cmake", regular, true},
+		{"static lib", "opt/forge/lib/libdemo.a", regular, true},
+		{"libtool archive", "opt/forge/lib/libdemo.la", regular, true},
+		{"pkgconfig file by suffix", "opt/forge/lib/demo.pc", regular, true},
+		{"unversioned so symlink", "opt/forge/lib/libdemo.so", fs.ModeSymlink | 0o777, true},
+		// A python package directory that happens to be named cmake is runtime
+		// payload: meson imports mesonbuild.cmake while resolving dependencies.
+		{"meson cmake package", "opt/forge/lib/python3.13/site-packages/mesonbuild/cmake/__init__.py", regular, false},
+		// aclocal macro dirs ship in the runtime package on every distribution,
+		// and autoreconf needs libtool.m4 to expand LT_INIT.
+		{"aclocal macros", "opt/forge/share/aclocal/libtool.m4", regular, false},
+		{"versioned aclocal dir", "opt/forge/share/aclocal-1.20/aclocal.in", regular, false},
+		{"binary", "opt/forge/bin/forge", fs.FileMode(0o755), false},
+		{"versioned shared lib", "opt/forge/lib/libdemo.so.1.0", regular, false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, isDevPath(tc.path, tc.mode))
+		})
+	}
 }
 
 func TestInspectELF_RealBinary(t *testing.T) {
