@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -96,4 +97,29 @@ func TestExtract_PreservesTarModTime(t *testing.T) {
 	di, err := os.Stat(filepath.Join(dest, "pkg"))
 	require.NoError(t, err)
 	assert.Equal(t, dirTime, di.ModTime().UTC())
+}
+
+func TestExtract_TarXz(t *testing.T) {
+	if _, err := exec.LookPath("tar"); err != nil {
+		t.Skip("tar not available")
+	}
+	if _, err := exec.LookPath("xz"); err != nil {
+		t.Skip("xz not available")
+	}
+
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src")
+	require.NoError(t, os.MkdirAll(filepath.Join(src, "pkg-1.0"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(src, "pkg-1.0", "README"), []byte("hello"), 0o644))
+
+	archivePath := filepath.Join(dir, "pkg-1.0.tar.xz")
+	cmd := exec.Command("tar", "cJf", archivePath, "-C", src, "pkg-1.0")
+	require.NoError(t, cmd.Run())
+
+	dest := filepath.Join(dir, "out")
+	require.NoError(t, Extract(archivePath, dest))
+
+	got, err := os.ReadFile(filepath.Join(dest, "pkg-1.0", "README"))
+	require.NoError(t, err)
+	assert.Equal(t, "hello", string(got))
 }

@@ -17,19 +17,38 @@ import (
 	"time"
 )
 
-// Extract extracts .tar.gz, .tgz, .tar, and .zip archives into dest, rejecting
-// entries that attempt to escape dest.
+// Extract extracts .tar.gz, .tgz, .tar, .tar.xz, .tar.bz2, and .zip archives
+// into dest. Formats the Go standard library cannot decode are delegated to the
+// system tar, which refuses absolute paths and members that escape dest.
 func Extract(path, dest string) error {
 	switch {
 	case strings.HasSuffix(path, ".tar.gz"), strings.HasSuffix(path, ".tgz"):
 		return extractTarGz(path, dest)
 	case strings.HasSuffix(path, ".tar"):
 		return extractTar(path, dest)
+	case strings.HasSuffix(path, ".tar.xz"), strings.HasSuffix(path, ".txz"):
+		return extractViaTar(path, dest, "xJf")
+	case strings.HasSuffix(path, ".tar.bz2"), strings.HasSuffix(path, ".tbz2"), strings.HasSuffix(path, ".tbz"):
+		return extractViaTar(path, dest, "xjf")
 	case strings.HasSuffix(path, ".zip"):
 		return extractZip(path, dest)
 	default:
 		return fmt.Errorf("unsupported archive format: %s", path)
 	}
+}
+
+// extractViaTar uses the system tar for compression formats the Go standard
+// library cannot decode. GNU tar rejects members with absolute paths or ".."
+// components, so extraction stays inside dest.
+func extractViaTar(path, dest, flags string) error {
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		return err
+	}
+	cmd := exec.Command("tar", flags, path, "-C", dest)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("extract %s: %w: %s", filepath.Base(path), err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 // ResolveSourceDir returns a single nested directory containing a build file,
